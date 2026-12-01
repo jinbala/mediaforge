@@ -38,6 +38,10 @@ async def test_ingest_without_dashscope_indexes_metadata_and_requires_the_image(
     store = AsyncMock()
     upsert_products = AsyncMock()
     image_url = "/api/v1/files/rag/global/SKU001.jpg"
+    text_embedding = AsyncMock()
+    image_embedding = AsyncMock()
+    monkeypatch.setattr(DashScopeEmbeddingClient, "embed_text", text_embedding)
+    monkeypatch.setattr(DashScopeEmbeddingClient, "embed_image", image_embedding)
     monkeypatch.setattr(ingest, "get_vector_store", lambda: store)
     monkeypatch.setattr(ingest, "upsert_products", upsert_products)
     monkeypatch.setattr(ingest, "_prepare_image", AsyncMock(side_effect=[
@@ -48,6 +52,8 @@ async def test_ingest_without_dashscope_indexes_metadata_and_requires_the_image(
         [{"product_id": "SKU001", "description": "white shirt"}, {"product_id": "SKU002"}],
         require_image=True,
     )
+    text_embedding.assert_not_awaited()
+    image_embedding.assert_not_awaited()
 
     items = store.upsert.await_args.args[0]
     assert [(item.product_id, item.search_text, item.image_url) for item in items] == [

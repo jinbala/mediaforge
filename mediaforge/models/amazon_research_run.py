@@ -5,7 +5,7 @@ from uuid import UUID
 from pydantic import BaseModel, Field
 
 from mediaforge.models.amazon_category import CategoryAnalysis, CategoryInputs, CategoryScope
-from mediaforge.models.amazon_product import ProductCosts, ProductDepth
+from mediaforge.models.amazon_product import AuthorizedProductReview, ProductCosts, ProductDepth
 from mediaforge.models.amazon_research import (
     AmazonListing,
     AmazonResearchReport,
@@ -41,6 +41,7 @@ class AmazonResearchRunRequest(AmazonResearchRequest):
     submission_id: UUID | None = None
     category: CategoryInputs | None = None
     product_costs: ProductCosts | None = None
+    authorized_reviews: list[AuthorizedProductReview] = Field(default_factory=list, max_length=20)
     context: AmazonResearchContext | None = None
     supplemental_notes: str = Field(default="", max_length=2000)
 

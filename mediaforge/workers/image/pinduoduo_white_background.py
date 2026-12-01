@@ -25,7 +25,11 @@ class PinduoduoWhiteBackgroundWorker(BaseImageWorker):
         generation_mode: str = "standard",
     ) -> WorkerResult:
         result = WorkerResult()
-        if "pinduoduo" not in sku.target_platforms or not self.includes_output("pinduoduo"):
+        if (
+            "pinduoduo" not in sku.target_platforms
+            or f"{self.output_type}:pinduoduo" in sku.skipped_image_slots
+            or not self.includes_output("pinduoduo")
+        ):
             return result
         if generation_context is None:
             generation_context = await self.prepare_generation_context(sku, tenant_id)

@@ -48,6 +48,21 @@ def create_celery() -> Celery:
         enable_utc=True,
         # Beat schedule
         beat_schedule={
+            "process-product-imports": {
+                "task": "mediaforge.orchestrator.maintenance.process_product_imports",
+                "schedule": crontab(minute="*"),
+                "options": {"expires": 55},
+            },
+            "recover-generation-dispatch": {
+                "task": "mediaforge.orchestrator.maintenance.recover_generation_dispatch",
+                "schedule": crontab(minute="*"),
+                "options": {"expires": 55},
+            },
+            "sample-amazon-monitors": {
+                "task": "mediaforge.orchestrator.maintenance.sample_amazon_monitors",
+                "schedule": crontab(minute="*"),
+                "options": {"expires": 55},
+            },
             "purge-expired-refresh-tokens": {
                 "task": "mediaforge.orchestrator.maintenance.purge_expired_tokens",
                 "schedule": crontab(minute=0, hour="*/6"),

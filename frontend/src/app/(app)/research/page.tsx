@@ -8,23 +8,30 @@ import {
   ArrowDownToLine,
   ArrowRight,
   ChevronDown,
+  Clock3,
   ExternalLink,
+  FileText,
   History,
   ImageOff,
   ListOrdered,
   Loader2,
   PackageSearch,
   Search,
+  SlidersHorizontal,
   Store,
 } from 'lucide-react'
 
 import { AmazonCategoryFields, AmazonCategoryReport } from '@/components/research/AmazonCategoryReport'
 import { AmazonGalleryReferences } from '@/components/research/AmazonGalleryReferences'
 import { AmazonProductCostsFields, AmazonProductReport } from '@/components/research/AmazonProductReport'
+import { AmazonAuthorizedReviewFields } from '@/components/research/AmazonAuthorizedReviewFields'
+import type { AuthorizedProductReview } from '@/lib/amazon-product'
 import { AmazonRunDetails } from '@/components/research/AmazonRunDetails'
 import { AmazonResearchWorkspace } from '@/components/research/AmazonResearchWorkspace'
 import { AmazonSkills } from '@/components/research/AmazonSkills'
+import { AmazonMonitor } from '@/components/research/AmazonMonitor'
 import { AmazonScriptTools } from '@/components/research/AmazonScriptTools'
+import { AmazonCandidates } from '@/components/research/AmazonCandidates'
 import { AmazonStoreProductMatrix } from '@/components/research/AmazonStoreProductMatrix'
 import { AmazonStoreBenchmarks } from '@/components/research/AmazonStoreBenchmarks'
 import { AmazonStoreRevenue } from '@/components/research/AmazonStoreRevenue'
@@ -40,7 +47,6 @@ import { readCategoryInputs, type CategoryInputs } from '@/lib/amazon-category'
 import { readProductCosts } from '@/lib/amazon-product'
 import type { AmazonResearchContext } from '@/lib/amazon-research-common'
 import {
-  AMAZON_BRIEF_KEY,
   AMAZON_BRIEF_LIMIT,
   AMAZON_BRIEF_PARAM,
   activeAmazonRun,
@@ -63,6 +69,7 @@ import {
   type AmazonRetryTarget,
   type AmazonRun,
   type AmazonRunSummary,
+  type ResearchImageBrief,
   type ResearchMode,
 } from '@/lib/amazon-research'
 import { cn } from '@/lib/utils'
@@ -70,10 +77,19 @@ import { useAuth } from '@/store/auth'
 import type { AmazonImageReferences } from '@/types/job'
 
 const modes = [
-  { value: 'product', label: '单品调研', hint: '卖点、排名与评论样本', sourceLabel: 'ASIN 或商品链接', placeholder: 'B0033SHO4Q 或 https://www.amazon.com/dp/…', icon: PackageSearch },
-  { value: 'bestsellers', label: '类目榜单', hint: '对比榜单商品与页面价格', sourceLabel: 'Best Sellers 榜单链接', placeholder: 'https://www.amazon.com/gp/bestsellers/fashion', icon: ListOrdered },
-  { value: 'store', label: '品牌店铺', hint: '自动采集品牌店铺多个栏目', sourceLabel: '品牌店铺或栏目链接', placeholder: 'https://www.amazon.com/stores/品牌/page/…', icon: Store },
+  { value: 'product', label: '单品调研', hint: '卖点、排名与评论样本', sourceLabel: 'ASIN 或商品链接', placeholder: '如 B0033SHO4Q', icon: PackageSearch },
+  { value: 'bestsellers', label: '类目榜单', hint: '对比榜单商品与页面价格', sourceLabel: 'Best Sellers 榜单链接', placeholder: 'amazon.com/gp/bestsellers/…', icon: ListOrdered },
+  { value: 'store', label: '品牌店铺', hint: '自动采集品牌店铺多个栏目', sourceLabel: '品牌店铺或栏目链接', placeholder: 'amazon.com/stores/…', icon: Store },
 ] as const
+
+const researchPanels = [
+  { id: 'research', label: '市场调研', icon: Search },
+  { id: 'tools', label: '调研工具', icon: SlidersHorizontal },
+  { id: 'monitor', label: '定时监控', icon: Clock3 },
+  { id: 'skills', label: '运营技能', icon: FileText },
+] as const
+
+type ResearchPanel = typeof researchPanels[number]['id']
 
 // 三种调研结果共用商品缩略图。缺图或 CDN 加载失败时显示占位。
 function AmazonThumbnail({ src, size }: { src?: string | null, size: number }) {
@@ -264,12 +280,18 @@ export default function ResearchPage() {
   const router = useRouter()
   const user = useAuth((state) => state.user)
   const historyKey = user ? amazonHistoryKey(user.tenant_id, user.user_id) : null
+  const [panel, setPanel] = useState<ResearchPanel>('research')
   const [mode, setMode] = useState<ResearchMode>('product')
   const [source, setSource] = useState('')
   const [keyword, setKeyword] = useState('')
   const [reviewSamples, setReviewSamples] = useState('')
+  const [authorizedReviews, setAuthorizedReviews] = useState<AuthorizedProductReview[]>([])
   const [legacyReport, setLegacyReport] = useState<AmazonReport | null>(null)
   const [run, setRun] = useState<AmazonRun | null>(null)
+  const [targetSku, setTargetSku] = useState('')
+  const [handoffs, setHandoffs] = useState<ResearchImageBrief[]>([])
+  const [handoffBusy, setHandoffBusy] = useState(false)
+  const [handoffOffset, setHandoffOffset] = useState(0)
   const report = run ? run.report : legacyReport
   const [brief, setBrief] = useState('')
   const [gallerySelection, setGallerySelection] = useState<{ reportKey: string; references: AmazonImageReferences } | null>(null)
@@ -313,6 +335,7 @@ export default function ResearchPage() {
 
   async function runResearch(nextMode: ResearchMode, nextSource: string, options: {
     samples?: string
+    authorizedReviews?: AuthorizedProductReview[]
     category?: CategoryInputs
     productCosts?: ReturnType<typeof readProductCosts>
     context?: AmazonResearchContext
@@ -328,6 +351,7 @@ export default function ResearchPage() {
         ...body,
         category: nextMode === 'bestsellers' ? options.category : undefined,
         product_costs: nextMode === 'product' ? options.productCosts ?? undefined : undefined,
+        authorized_reviews: nextMode === 'product' ? options.authorizedReviews : undefined,
         context: options.context,
         supplemental_notes: options.supplementalNotes,
         submission_id: crypto.randomUUID(),
@@ -349,6 +373,7 @@ export default function ResearchPage() {
       const category = mode === 'bestsellers' ? readCategoryInputs(form) : undefined
       const productCosts = mode === 'product' ? readProductCosts(form) : undefined
       void runResearch(mode, source, { samples: mode === 'product' ? reviewSamples : '', category, productCosts,
+        authorizedReviews,
         supplementalNotes: String(form.get('supplemental-notes') ?? '').trim() })
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : '请检查类目调研参数。')
@@ -360,6 +385,7 @@ export default function ResearchPage() {
     setMode(nextMode)
     setSource(url)
     setReviewSamples('')
+    setAuthorizedReviews([])
     const sampleAsin = asin ?? (nextMode === 'product' ? url.match(/\/dp\/([A-Z0-9]{10})(?:[/?#]|$)/i)?.[1]?.toUpperCase() : run?.report?.product?.asin)
     const context = run && run.mode !== nextMode && (nextMode !== 'product' || sampleAsin)
       ? { run_id: run.id, asin: sampleAsin, direction: direction?.slice(0, 240) } : undefined
@@ -415,6 +441,7 @@ export default function ResearchPage() {
     setLegacyReport(saved)
     setBrief(saved.product?.image_brief ?? '')
     setError('')
+    setPanel('research')
     setHistoryOpen(false)
   }
 
@@ -428,9 +455,11 @@ export default function ResearchPage() {
       setSource(saved.source)
       setKeyword(saved.inputs.keyword)
       setReviewSamples(saved.inputs.review_samples ?? '')
+      setAuthorizedReviews(saved.inputs.authorized_reviews ?? [])
       setBrief(saved.report?.product?.image_brief ?? '')
       setPollError('')
       setError('')
+      setPanel('research')
       setHistoryOpen(false)
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : '无法打开调研任务。'
@@ -462,14 +491,33 @@ export default function ResearchPage() {
     )
   }
 
-  function sendBrief(value = brief || galleryProduct?.image_brief || '') {
+  async function openHandoffs(offset = 0) {
+    setHandoffBusy(true)
     try {
-      // 正文暂存在当前标签页，地址栏只传 ID，图片创作页用它匹配这次带入的需求。
-      const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), (part) => part.toString(16).padStart(8, '0')).join('')
-      sessionStorage.setItem(AMAZON_BRIEF_KEY, JSON.stringify({ id, brief: value.trim(), references }))
-      router.push('/batch?' + AMAZON_BRIEF_PARAM + '=' + id)
-    } catch {
-      setError('带入失败，可复制图片需求后粘贴到图片创作。')
+      setHandoffs(await api.get<ResearchImageBrief[]>(`/v1/research/amazon/image-briefs?offset=${offset}`))
+      setHandoffOffset(offset)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : '交接记录读取失败')
+    } finally {
+      setHandoffBusy(false)
+    }
+  }
+
+  async function sendBrief(value = brief || galleryProduct?.image_brief || '') {
+    if (!run || handoffBusy) {
+      if (!run) setError('请从服务端调研记录打开报告，再保存图片需求。')
+      return
+    }
+    setHandoffBusy(true)
+    try {
+      const saved = await api.post<ResearchImageBrief>(`/v1/research/amazon/runs/${run.id}/image-briefs`, {
+        brief: value.trim(), image_references: references, target_sku: targetSku,
+      })
+      router.push('/batch?' + AMAZON_BRIEF_PARAM + '=' + saved.id)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : '保存交接失败，请重试。')
+    } finally {
+      setHandoffBusy(false)
     }
   }
 
@@ -482,11 +530,11 @@ export default function ResearchPage() {
   const referenceCount = Object.keys(references).length
   const briefButtonLabel = referenceCount ? `带入需求和 ${referenceCount} 张参考图` : '仅带入文字需求'
   const galleryReferences = galleryProduct && <AmazonGalleryReferences
-    key={galleryKey}
+    key={'gallery-' + galleryKey}
     images={galleryProduct.gallery_image_urls?.length
       ? galleryProduct.gallery_image_urls
       : [...(productOverview?.images.map((image) => image.url) ?? []), galleryProduct.image_url]}
-    busy={loading} references={references}
+    busy={loading || handoffBusy} references={references}
     onChange={(next) => setGallerySelection({ reportKey: galleryKey, references: next })}
     onCreate={() => sendBrief()}
   />
@@ -495,60 +543,23 @@ export default function ResearchPage() {
   const productArchive = run?.snapshot.product_archive
 
   return (
-    <div className="mx-auto max-w-[1180px] space-y-6">
-      <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 border-b pb-4">
+    <div className="mx-auto max-w-[1440px] space-y-4 sm:space-y-5">
+      <header className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">亚马逊调研</h1>
-          <p className="mt-1 text-sm text-muted-foreground">调研 Amazon 美国站公开页面，查找可用于选品和图片制作的线索。</p>
+          <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">亚马逊调研</h1>
+          <p className="mt-1 text-sm text-muted-foreground">从 Amazon 美国站的公开商品、榜单和店铺发现选品线索。</p>
         </div>
-        <Button asChild variant="outline">
-          <a href="https://www.amazon.com/" target="_blank" rel="noopener noreferrer" aria-label="打开 Amazon 美国站（新标签页）">
-            打开 Amazon 美国站 <ExternalLink aria-hidden="true" />
-          </a>
-        </Button>
-      </header>
-
-      {/* 关闭表单自动补全，避免历史商品或店铺链接弹层遮挡报告。 */}
-      <form onSubmit={submit} autoComplete="off" className="space-y-4 rounded-xl border bg-card p-4 sm:p-5" aria-busy={loading}>
-        <div className="flex flex-col gap-2 md:flex-row">
-          <div className="grid min-w-0 flex-1 gap-2 sm:grid-cols-3" role="group" aria-label="调研类型">
-            {modes.map(({ value, label, hint, icon: Icon }) => (
-              <button
-                type="button"
-                key={value}
-                aria-pressed={mode === value}
-                disabled={loading}
-                onClick={() => {
-                  if (value !== mode) {
-                    setMode(value)
-                    setSource('')
-                    setReviewSamples('')
-                    setError('')
-                  }
-                }}
-                className={cn(
-                  'flex items-center gap-3 rounded-lg border px-3 py-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-70',
-                  mode === value ? 'border-primary/50 bg-primary/10' : 'bg-background hover:bg-muted/50',
-                )}
-              >
-                <Icon aria-hidden="true" className={cn('h-5 w-5 shrink-0', mode === value ? 'text-primary' : 'text-muted-foreground')} />
-                <span>
-                  <span className="block text-sm font-medium">{label}</span>
-                  <span className="mt-0.5 block text-xs text-muted-foreground">{hint}</span>
-                </span>
-              </button>
-            ))}
-          </div>
+        <div className="flex flex-wrap items-center gap-2">
           <Dialog open={historyOpen} onOpenChange={toggleHistory}>
             <DialogTrigger asChild>
-              <Button type="button" variant="outline" className="h-auto min-h-10 self-end md:self-stretch" disabled={loading || !historyKey}>
+              <Button type="button" variant="outline" size="sm" disabled={loading || !historyKey}>
                 <History aria-hidden="true" />历史记录
               </Button>
             </DialogTrigger>
             <DialogContent className="w-[calc(100%-2rem)] gap-3 rounded-lg p-4 sm:p-6">
               <DialogHeader>
                 <DialogTitle>调研历史记录</DialogTitle>
-                <DialogDescription>店铺和类目深调研可在同一账号的其他设备打开。旧单页结果保存在当前浏览器。</DialogDescription>
+                <DialogDescription>单品、类目和店铺深调研可在同一账号的其他设备打开。旧单页结果保存在当前浏览器。</DialogDescription>
               </DialogHeader>
               {historyError && <p role="status" className="text-sm text-muted-foreground">{historyError}</p>}
               {historyBusy && <p role="status" className="text-sm text-muted-foreground">正在读取调研任务…</p>}
@@ -593,219 +604,332 @@ export default function ResearchPage() {
               )}
             </DialogContent>
           </Dialog>
-        </div>
-
-        <div className="grid gap-3 md:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_auto] md:items-end">
-          <div className="space-y-1.5">
-            <Label htmlFor="research-source">{activeMode.sourceLabel}</Label>
-            <Input id="research-source" required maxLength={2000} value={source} onChange={(event) => setSource(event.target.value)} placeholder={activeMode.placeholder} disabled={loading} spellCheck={false} />
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="research-keyword">搜索联想词种子（可选）</Label>
-            <Input id="research-keyword" maxLength={100} value={keyword} onChange={(event) => setKeyword(event.target.value)} placeholder="如 womens linen pants" disabled={loading} />
-          </div>
-          <Button type="submit" disabled={loading || !source.trim()}>
-            {loading ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Search aria-hidden="true" />}
-            {loading ? '正在调研' : '开始调研'}
+          <Button asChild variant="ghost" size="sm">
+            <a href="https://www.amazon.com/" target="_blank" rel="noopener noreferrer" aria-label="打开 Amazon 美国站（新标签页）">
+              Amazon 美国站 <ExternalLink aria-hidden="true" />
+            </a>
           </Button>
         </div>
-
-        {mode === 'product' && (
-          <details className="text-sm">
-            <summary className="w-fit cursor-pointer font-medium text-muted-foreground hover:text-foreground">补充评论样本（可选）</summary>
-            <Textarea
-              aria-label="补充评论样本"
-              className="mt-2"
-              maxLength={4000}
-              value={reviewSamples}
-              onChange={(event) => setReviewSamples(event.target.value)}
-              disabled={loading}
-              placeholder="每行粘贴一条评论片段，支持中英文。"
-            />
-          </details>
-        )}
-        {mode === 'bestsellers' && <AmazonCategoryFields key={run?.mode === 'bestsellers' ? run.id : 'new-category'} saved={run?.mode === 'bestsellers' ? run.inputs.category : undefined} />}
-        {mode === 'product' && <AmazonProductCostsFields key={run?.mode === 'product' ? run.id : 'new-product'} saved={run?.mode === 'product' ? run.inputs.product_costs : undefined} />}
-        <details className="text-sm">
-          <summary className="w-fit cursor-pointer font-medium text-muted-foreground">补充公开或授权资料（可选）</summary>
-          <Textarea key={run?.id ?? mode} name="supplemental-notes" aria-label="补充公开或授权资料" maxLength={2000}
-            className="mt-2" defaultValue={run?.mode === mode ? run.inputs.supplemental_notes : ''}
-            placeholder="说明可引用的资料、来源与采集日期；不要填写凭证或个人信息。补充资料不计入公开样本统计。" />
-        </details>
-        <p className="sr-only" role="status">{loading ? '正在读取 Amazon 页面' : report ? '调研报告已就绪' : ''}</p>
-      </form>
-
-      <AmazonScriptTools key={historyKey ?? 'anonymous'} historyKey={historyKey} keyword={keyword} source={mode === 'product' ? source : ''} />
-      <AmazonSkills key={'skills-' + (historyKey ?? 'anonymous')} />
-
-      {error && (
-        <div role="alert" className="flex gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive">
-          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />{error}
+      </header>
+      <details className="rounded-lg border bg-card p-3" onToggle={(event) => {
+        if (event.currentTarget.open) void openHandoffs()
+      }}>
+        <summary className="cursor-pointer text-sm font-medium">图片需求交接记录</summary>
+        <ul className="mt-2 space-y-2 text-sm">
+          {handoffs.map((item) => (
+            <li key={item.id} className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b py-2">
+              <span>第 {item.version} 版 · {item.target_sku || 'SKU 待定'} · {new Date(item.created_at).toLocaleString()}</span>
+              <Button variant="link" size="sm" className="h-auto p-0" onClick={() => void openRun(item.run_id)}>查看来源调研</Button>
+              <Button variant="link" size="sm" className="h-auto p-0" onClick={() => router.push('/batch?' + AMAZON_BRIEF_PARAM + '=' + item.id)}>打开创作</Button>
+            </li>
+          ))}
+          {!handoffs.length && <li className="text-muted-foreground">{handoffBusy ? '正在读取…' : '暂无交接记录'}</li>}
+        </ul>
+        <div className="mt-2 flex gap-2">
+          <Button variant="outline" size="sm" disabled={handoffBusy || handoffOffset === 0} onClick={() => void openHandoffs(handoffOffset - 30)}>上一页</Button>
+          <Button variant="outline" size="sm" disabled={handoffBusy || handoffs.length < 30} onClick={() => void openHandoffs(handoffOffset + 30)}>下一页</Button>
         </div>
-      )}
+      </details>
 
-      {run && <AmazonRunDetails key={run.id} run={run} busy={loading} pollError={pollError} onRetry={(target, key) => void retryRun(target, key)} />}
-      {run && <AmazonResearchWorkspace run={run} busy={loading} onOpen={(id) => void openRun(id)} onRetryTranslation={() => void retryRun('translation')} />}
+      <nav aria-label="亚马逊调研功能" className="grid grid-cols-2 gap-1.5 rounded-xl border bg-card p-1.5 sm:flex sm:gap-2">
+        {researchPanels.map(({ id, label, icon: Icon }) => (
+          <Button
+            key={id}
+            id={`research-nav-${id}`}
+            type="button"
+            variant="ghost"
+            aria-pressed={panel === id}
+            aria-controls={`research-panel-${id}`}
+            onClick={() => setPanel(id)}
+            className={cn(
+              'min-w-0 justify-start border border-transparent px-3 sm:px-4',
+              panel === id ? 'border-primary/25 bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary' : 'text-muted-foreground',
+            )}
+          >
+            <Icon aria-hidden="true" />{label}
+          </Button>
+        ))}
+      </nav>
 
-      {run?.mode === 'product' && galleryReferences}
-      {run?.mode === 'product' && <AmazonProductReport key={run.id} run={run} onBrief={sendBrief} briefButtonLabel={briefButtonLabel} onStore={(url) => openRelated('store', url)} />}
-      {run?.mode === 'bestsellers' && <AmazonCategoryReport run={run} busy={loading} onProduct={(url, asin, direction) => openRelated('product', url, asin, direction)} onStore={(asin, direction) => void openCategoryStore(asin, direction)} />}
-      {run?.mode === 'store' && run.snapshot.product_matrix && <AmazonStoreProductMatrix key={'matrix-' + run.id} run={run} matrix={run.snapshot.product_matrix} onOpen={(id) => void openRun(id)} />}
-      {run?.snapshot.competition && !activeAmazonRun(run) && <AmazonStoreBenchmarks competition={run.snapshot.competition} />}
-      {run?.snapshot.revenue && <AmazonStoreRevenue run={run} revenue={run.snapshot.revenue} />}
-      {run?.snapshot.growth && <AmazonStoreGrowth growth={run.snapshot.growth} />}
+      {/* 面板切换只隐藏内容，调研草稿和各工具结果保留在当前页面。 */}
+      <section id="research-panel-research" aria-labelledby="research-nav-research" hidden={panel !== 'research'} className="min-w-0 space-y-4 sm:space-y-5">
+        {/* 关闭浏览器自动补全，避免历史链接弹层遮住调研内容。 */}
+        <form onSubmit={submit} autoComplete="off" className="space-y-4 rounded-xl border bg-card p-3 sm:p-5" aria-busy={loading}
+          onInvalidCapture={(event) => {
+            // 表单折叠后，展开无效字段所在的区域，浏览器才能定位它。
+            let disclosure = (event.target as HTMLElement).closest('details')
+            while (disclosure && event.currentTarget.contains(disclosure)) {
+              disclosure.open = true
+              disclosure = disclosure.parentElement?.closest('details') ?? null
+            }
+          }}>
+          <div className="grid grid-cols-3 gap-1.5 sm:gap-2" role="group" aria-label="调研类型">
+            {modes.map(({ value, label, hint, icon: Icon }) => (
+              <button
+                type="button"
+                key={value}
+                aria-pressed={mode === value}
+                disabled={loading}
+                onClick={() => {
+                  if (value !== mode) {
+                    setMode(value)
+                    setSource('')
+                    setReviewSamples('')
+                    setError('')
+                  }
+                }}
+                className={cn(
+                  'flex min-w-0 items-center justify-center gap-1.5 rounded-lg border px-1 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-70 sm:justify-start sm:gap-3 sm:px-3',
+                  mode === value ? 'border-primary/45 bg-primary/10' : 'bg-background/60 hover:bg-muted/50',
+                )}
+              >
+                <Icon aria-hidden="true" className={cn('size-3.5 shrink-0 sm:size-5', mode === value ? 'text-primary' : 'text-muted-foreground')} />
+                <span>
+                  <span className="block text-xs font-medium sm:text-sm">{label}</span>
+                  <span className="mt-0.5 hidden text-xs text-muted-foreground sm:block">{hint}</span>
+                </span>
+              </button>
+            ))}
+          </div>
 
-      {report && (!run || run.mode === 'store') && (
-        <article className="space-y-5" aria-label="调研报告">
-          <header className="flex flex-wrap items-start justify-between gap-3 border-b pb-4">
-            <div className="min-w-0 flex-1 space-y-1">
-              <h2 className="break-words text-lg font-semibold">{report.title_zh ?? report.title}</h2>
-              {report.title_zh && <p className="break-words text-xs text-muted-foreground" lang="en">{report.title}</p>}
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                <a href={report.source_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 hover:text-primary">查看 Amazon 来源 <ExternalLink className="h-3 w-3" /></a>
-                <time dateTime={report.collected_at}>{amazonTime(report.collected_at)}</time>
+          <div className="grid gap-3 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)_auto] lg:items-end">
+            <div className="min-w-0 space-y-1.5">
+              <Label htmlFor="research-source">{activeMode.sourceLabel}</Label>
+              <Input id="research-source" required maxLength={2000} value={source} onChange={(event) => setSource(event.target.value)} placeholder={activeMode.placeholder} disabled={loading} spellCheck={false} />
+            </div>
+            <div className="min-w-0 space-y-1.5">
+              <Label htmlFor="research-keyword">联想关键词 <span className="font-normal text-muted-foreground">（可选）</span></Label>
+              <Input id="research-keyword" maxLength={100} value={keyword} onChange={(event) => setKeyword(event.target.value)} placeholder="如 womens linen pants" disabled={loading} />
+            </div>
+            <Button type="submit" disabled={loading || !source.trim()}>
+              {loading ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Search aria-hidden="true" />}
+              {loading ? '正在调研' : '开始调研'}
+            </Button>
+          </div>
+
+          <details className="group/conditions border-t pt-2 text-sm">
+            <summary className="flex w-fit cursor-pointer list-none items-center gap-2 rounded-md px-2 py-1.5 font-medium text-muted-foreground hover:bg-muted/40 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+              <ChevronDown aria-hidden="true" className="size-4 -rotate-90 transition-transform group-open/conditions:rotate-0" />
+              补充调研条件 <span className="text-xs font-normal">（可选）</span>
+            </summary>
+            <div className="space-y-3 pt-2">
+              {mode === 'product' && (
+                <>
+                  <AmazonProductCostsFields key={run?.mode === 'product' ? run.id : 'new-product'} saved={run?.mode === 'product' ? run.inputs.product_costs : undefined} />
+                  <div className="space-y-2 rounded-md border p-3">
+                    <Label htmlFor="research-review-samples">评论样本</Label>
+                    <Textarea
+                      id="research-review-samples"
+                      maxLength={4000}
+                      value={reviewSamples}
+                      onChange={(event) => setReviewSamples(event.target.value)}
+                      disabled={loading}
+                      placeholder="每行粘贴一条评论片段，支持中英文。"
+                    />
+                    <AmazonAuthorizedReviewFields value={authorizedReviews} onChange={setAuthorizedReviews} disabled={loading} />
+                  </div>
+                </>
+              )}
+              {mode === 'bestsellers' && <AmazonCategoryFields key={run?.mode === 'bestsellers' ? run.id : 'new-category'} saved={run?.mode === 'bestsellers' ? run.inputs.category : undefined} />}
+              <div className="space-y-2 rounded-md border p-3">
+                <Label htmlFor="research-supplemental-notes">公开或授权资料</Label>
+                <Textarea id="research-supplemental-notes" key={run?.id ?? mode} name="supplemental-notes" maxLength={2000}
+                  defaultValue={run?.mode === mode ? run.inputs.supplemental_notes : ''}
+                  placeholder="说明可引用的资料、来源与采集日期；不要填写凭证或个人信息。补充资料不计入公开样本统计。" />
               </div>
             </div>
-            <div className="flex flex-wrap gap-2">
-              {storeUrl && (
-                <Button variant="outline" disabled={loading} onClick={() => openRelated('store', storeUrl)}>
-                  <Store aria-hidden="true" />调研品牌店铺
-                </Button>
-              )}
-              <Button variant="outline" onClick={() => downloadReport(report)}><ArrowDownToLine aria-hidden="true" />下载报告</Button>
-            </div>
-          </header>
+          </details>
+          <p className="sr-only" role="status">{loading ? '正在读取 Amazon 页面' : report ? '调研报告已就绪' : ''}</p>
+        </form>
 
-          {report.warnings.length > 0 && (
-            <ul className="space-y-1 rounded-lg border border-amber-500/30 bg-amber-500/[0.06] px-4 py-3 text-sm text-muted-foreground">
-              {report.warnings.map((warning) => <li key={warning}>{warning}</li>)}
-            </ul>
-          )}
+        {error && (
+          <div role="alert" className="flex gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />{error}
+          </div>
+        )}
 
-          {product && (
-            <>
-              <div className="flex flex-wrap items-start gap-4 rounded-lg border bg-card p-4 sm:flex-nowrap">
-                <a className="rounded-md" href={product.url} target="_blank" rel="noreferrer" aria-label={`在 Amazon 查看商品 ${product.asin}`}>
-                  <AmazonThumbnail key={product.image_url} src={product.image_url} size={128} />
-                </a>
-                <dl className="grid min-w-0 flex-1 basis-48 grid-cols-2 gap-x-4 gap-y-3 text-sm md:grid-cols-3">
-                  {[
-                    ['ASIN', product.asin], ['品牌', product.brand], ['类目', product.category],
-                    ['页面价格', product.price], ['评分', product.rating && product.rating + ' / 5'], ['评分数', product.rating_count],
-                  ].map(([label, value]) => (
-                    <div key={label} className="min-w-0">
-                      <dt className="text-xs text-muted-foreground">{label}</dt>
-                      <dd className="mt-0.5 break-words font-medium">{value ?? '—'}</dd>
-                    </div>
-                  ))}
-                  {product.sales_ranks.length > 0 && (
-                    <div className="col-span-full min-w-0">
-                      <dt className="text-xs text-muted-foreground">畅销排名</dt>
-                      <dd className="mt-1 flex flex-wrap gap-2">{product.sales_ranks.map((rank) => <Badge variant="outline" key={rank}>{rank}</Badge>)}</dd>
-                    </div>
-                  )}
-                </dl>
-              </div>
-              {product.highlights.length > 0 && (
-                <section className="rounded-lg border bg-card p-4">
-                  <h3 className="font-medium">商品页卖点</h3>
-                  <ul className="mt-2 list-disc space-y-2 pl-5 text-sm text-muted-foreground">
-                    {product.highlights.map((item) => <li key={item}>{item}</li>)}
-                  </ul>
-                </section>
-              )}
-              {product.reviews.length > 0 && (
-                <section className="space-y-3 rounded-lg border bg-card p-4">
-                  <h3 className="font-medium">评论样本 · {product.reviews.length} 条</h3>
-                  {product.review_topics.length > 0 && (
-                    <ul className="grid gap-2 sm:grid-cols-2">
-                      {product.review_topics.map((topic) => (
-                        <li className="rounded-md border p-3" key={topic.label}>
-                          <p className="flex flex-wrap gap-x-2 text-sm font-medium">{topic.label}<span className="font-normal text-muted-foreground">{topic.matches} 条提及</span></p>
-                          <p className="mt-1 text-xs text-muted-foreground">{topic.suggestion}</p>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                  <details className="text-sm">
-                    <summary className="w-fit cursor-pointer font-medium text-muted-foreground hover:text-foreground">查看评论原文片段</summary>
-                    <ul className="mt-2 divide-y">
-                      {product.reviews.map((review) => (
-                        <li key={review.text} className="py-2">
-                          <p className="text-xs text-muted-foreground">{review.source === 'manual' ? '手动录入' : '商品公开页'}{review.rating && ' · ' + review.rating + ' 星'}</p>
-                          <p className="mt-1 break-words">{review.text}</p>
-                        </li>
-                      ))}
-                    </ul>
-                  </details>
-                </section>
-              )}
-              {galleryReferences}
-              <section className="space-y-3 rounded-lg border border-primary/25 bg-card p-4">
-                <Label htmlFor="image-brief" className="text-base font-medium">图片制作需求</Label>
-                <Textarea id="image-brief" className="min-h-32" maxLength={AMAZON_BRIEF_LIMIT} value={brief} onChange={(event) => setBrief(event.target.value)} />
-                <div className="flex flex-wrap items-center gap-3">
-                  <Button disabled={loading || (!brief.trim() && !referenceCount)} onClick={() => sendBrief()}>{briefButtonLabel} <ArrowRight aria-hidden="true" /></Button>
-                  {!referenceCount && <a href="#amazon-image-references" className="text-sm text-muted-foreground underline underline-offset-4 hover:text-foreground">先选择参考图</a>}
+        {run && <AmazonRunDetails key={'progress-' + run.id} run={run} busy={loading} pollError={pollError} onRetry={(target, key) => void retryRun(target, key)} />}
+        {run && <AmazonResearchWorkspace run={run} busy={loading} onOpen={(id) => void openRun(id)} onRetryTranslation={() => void retryRun('translation')} />}
+        <AmazonCandidates key={historyKey ?? 'candidates'} run={run} onOpen={openRun} onHandoff={(sku) => {
+          setTargetSku(sku)
+          document.getElementById('image-brief')?.focus()
+        }} />
+
+        {run?.mode === 'product' && galleryReferences}
+        {run?.mode === 'product' && <AmazonProductReport key={'product-' + run.id} run={run}
+          onRunChange={(saved) => setRun((current) => current?.id === saved.id && current.attempt === saved.attempt
+            && new Date(saved.updated_at) >= new Date(current.updated_at) ? saved : current)}
+          onBrief={sendBrief} briefButtonLabel={briefButtonLabel} onStore={(url) => openRelated('store', url)} />}
+        {run?.mode === 'bestsellers' && <AmazonCategoryReport run={run} busy={loading} onProduct={(url, asin, direction) => openRelated('product', url, asin, direction)} onStore={(asin, direction) => void openCategoryStore(asin, direction)} />}
+        {run?.mode === 'store' && run.snapshot.product_matrix && <AmazonStoreProductMatrix key={'matrix-' + run.id} run={run} matrix={run.snapshot.product_matrix} onOpen={(id) => void openRun(id)} />}
+        {run?.snapshot.competition && !activeAmazonRun(run) && <AmazonStoreBenchmarks competition={run.snapshot.competition} />}
+        {run?.snapshot.revenue && <AmazonStoreRevenue run={run} revenue={run.snapshot.revenue} />}
+        {run?.snapshot.growth && <AmazonStoreGrowth growth={run.snapshot.growth} />}
+
+        {report && (!run || run.mode === 'store') && (
+          <article className="space-y-5" aria-label="调研报告">
+            <header className="flex flex-wrap items-start justify-between gap-3 border-b pb-4">
+              <div className="min-w-0 flex-1 space-y-1">
+                <h2 className="break-words text-lg font-semibold">{report.title_zh ?? report.title}</h2>
+                {report.title_zh && <p className="break-words text-xs text-muted-foreground" lang="en">{report.title}</p>}
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                  <a href={report.source_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 hover:text-primary">查看 Amazon 来源 <ExternalLink className="h-3 w-3" /></a>
+                  <time dateTime={report.collected_at}>{amazonTime(report.collected_at)}</time>
                 </div>
-              </section>
-            </>
-          )}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {storeUrl && (
+                  <Button variant="outline" disabled={loading} onClick={() => openRelated('store', storeUrl)}>
+                    <Store aria-hidden="true" />调研品牌店铺
+                  </Button>
+                )}
+                <Button variant="outline" onClick={() => downloadReport(report)}><ArrowDownToLine aria-hidden="true" />下载报告</Button>
+              </div>
+            </header>
 
-          {(report.listings.length > 0 || productArchive) && (
-            <section className="rounded-lg border bg-card">
-              <h3 className="px-4 pt-4 font-medium">
-                {productArchive ? '商品归档' : '商品样本 · ' + (listingGroups.length < report.listings.length
-                  ? `${listingGroups.length} 组 · ${report.listings.length} 个 ASIN`
-                  : `${report.listings.length} 件`)}
-              </h3>
-              {productArchive && (
-                <div className="space-y-2 px-4 py-3">
-                  <dl className="flex flex-wrap gap-x-6 gap-y-2" aria-label="商品归档计数">
-                    {amazonArchiveCounts(productArchive).map(([label, count]) => (
-                      <div key={label}>
+            {report.warnings.length > 0 && (
+              <ul className="space-y-1 rounded-lg border border-amber-500/30 bg-amber-500/[0.06] px-4 py-3 text-sm text-muted-foreground">
+                {report.warnings.map((warning) => <li key={warning}>{warning}</li>)}
+              </ul>
+            )}
+
+            {product && (
+              <>
+                <div className="flex flex-wrap items-start gap-4 rounded-lg border bg-card p-4 sm:flex-nowrap">
+                  <a className="rounded-md" href={product.url} target="_blank" rel="noreferrer" aria-label={`在 Amazon 查看商品 ${product.asin}`}>
+                    <AmazonThumbnail key={product.image_url} src={product.image_url} size={128} />
+                  </a>
+                  <dl className="grid min-w-0 flex-1 basis-48 grid-cols-2 gap-x-4 gap-y-3 text-sm md:grid-cols-3">
+                    {[
+                      ['ASIN', product.asin], ['品牌', product.brand], ['类目', product.category],
+                      ['页面价格', product.price], ['评分', product.rating && product.rating + ' / 5'], ['评分数', product.rating_count],
+                    ].map(([label, value]) => (
+                      <div key={label} className="min-w-0">
                         <dt className="text-xs text-muted-foreground">{label}</dt>
-                        <dd className="text-base font-medium tabular-nums">{count}</dd>
+                        <dd className="mt-0.5 break-words font-medium">{value ?? '—'}</dd>
                       </div>
                     ))}
+                    {product.sales_ranks.length > 0 && (
+                      <div className="col-span-full min-w-0">
+                        <dt className="text-xs text-muted-foreground">畅销排名</dt>
+                        <dd className="mt-1 flex flex-wrap gap-2">{product.sales_ranks.map((rank) => <Badge variant="outline" key={rank}>{rank}</Badge>)}</dd>
+                      </div>
+                    )}
                   </dl>
-                  <p className="text-xs text-muted-foreground">{amazonArchiveCoverage(productArchive)}</p>
                 </div>
-              )}
-              {report.listings.length > 0 && <Listings items={report.listings} groups={listingGroups} ranked={report.mode === 'bestsellers'} loading={loading} run={run} onResearch={(url) => openRelated('product', url)} />}
-            </section>
-          )}
+                {product.highlights.length > 0 && (
+                  <section className="rounded-lg border bg-card p-4">
+                    <h3 className="font-medium">商品页卖点</h3>
+                    <ul className="mt-2 list-disc space-y-2 pl-5 text-sm text-muted-foreground">
+                      {product.highlights.map((item) => <li key={item}>{item}</li>)}
+                    </ul>
+                  </section>
+                )}
+                {product.reviews.length > 0 && (
+                  <section className="space-y-3 rounded-lg border bg-card p-4">
+                    <h3 className="font-medium">评论样本 · {product.reviews.length} 条</h3>
+                    {product.review_topics.length > 0 && (
+                      <ul className="grid gap-2 sm:grid-cols-2">
+                        {product.review_topics.map((topic) => (
+                          <li className="rounded-md border p-3" key={topic.label}>
+                            <p className="flex flex-wrap gap-x-2 text-sm font-medium">{topic.label}<span className="font-normal text-muted-foreground">{topic.matches} 条提及</span></p>
+                            <p className="mt-1 text-xs text-muted-foreground">{topic.suggestion}</p>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    <details className="text-sm">
+                      <summary className="w-fit cursor-pointer font-medium text-muted-foreground hover:text-foreground">查看评论原文片段</summary>
+                      <ul className="mt-2 divide-y">
+                        {product.reviews.map((review) => (
+                          <li key={review.text} className="py-2">
+                            <p className="text-xs text-muted-foreground">{review.source === 'manual' ? '手动录入' : '商品公开页'}{review.rating && ' · ' + review.rating + ' 星'}</p>
+                            <p className="mt-1 break-words">{review.text}</p>
+                          </li>
+                        ))}
+                      </ul>
+                    </details>
+                  </section>
+                )}
+                {galleryReferences}
+                <section className="space-y-3 rounded-lg border border-primary/25 bg-card p-4">
+                  <Label htmlFor="image-brief" className="text-base font-medium">图片制作需求</Label>
+                  <Textarea id="image-brief" className="min-h-32" maxLength={AMAZON_BRIEF_LIMIT} value={brief} onChange={(event) => setBrief(event.target.value)} />
+                  <Label htmlFor="brief-target-sku">目标 SKU（选填）</Label>
+                  <Input id="brief-target-sku" value={targetSku} maxLength={255} onChange={(event) => setTargetSku(event.target.value)} />
+                  <div className="flex flex-wrap items-center gap-3">
+                    <Button disabled={loading || handoffBusy || (!brief.trim() && !referenceCount)} onClick={() => void sendBrief()}>{briefButtonLabel} <ArrowRight aria-hidden="true" /></Button>
+                    {!referenceCount && <a href="#amazon-image-references" className="text-sm text-muted-foreground underline underline-offset-4 hover:text-foreground">先选择参考图</a>}
+                  </div>
+                </section>
+              </>
+            )}
 
-          {report.store_pages.length > 0 && !run && (
-            <section className="rounded-lg border bg-card p-4">
-              <h3 className="font-medium">店铺栏目 · {report.store_pages.length} 个</h3>
-              <ul className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                {report.store_pages.map((page) => (
-                    <li key={page.url}>
-                      <Button className="h-auto min-h-9 w-full justify-between whitespace-normal py-2 text-left" variant="outline" disabled={loading} onClick={() => openRelated('store', page.url)}>
-                        <span className="min-w-0 break-words">
-                          <span className="block">{page.title_zh ?? page.title}</span>
-                          {page.title_zh && <span className="block text-xs font-normal text-muted-foreground" lang="en">{page.title}</span>}
-                        </span>
-                        <ArrowRight aria-hidden="true" />
-                      </Button>
-                    </li>
-                ))}
-              </ul>
-            </section>
-          )}
+            {(report.listings.length > 0 || productArchive) && (
+              <section className="rounded-lg border bg-card">
+                <h3 className="px-4 pt-4 font-medium">
+                  {productArchive ? '商品归档' : '商品样本 · ' + (listingGroups.length < report.listings.length
+                    ? `${listingGroups.length} 组 · ${report.listings.length} 个 ASIN`
+                    : `${report.listings.length} 件`)}
+                </h3>
+                {productArchive && (
+                  <div className="space-y-2 px-4 py-3">
+                    <dl className="flex flex-wrap gap-x-6 gap-y-2" aria-label="商品归档计数">
+                      {amazonArchiveCounts(productArchive).map(([label, count]) => (
+                        <div key={label}>
+                          <dt className="text-xs text-muted-foreground">{label}</dt>
+                          <dd className="text-base font-medium tabular-nums">{count}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                    <p className="text-xs text-muted-foreground">{amazonArchiveCoverage(productArchive)}</p>
+                  </div>
+                )}
+                {report.listings.length > 0 && <Listings items={report.listings} groups={listingGroups} ranked={report.mode === 'bestsellers'} loading={loading} run={run} onResearch={(url) => openRelated('product', url)} />}
+              </section>
+            )}
 
-          {report.keyword && (
-            <section className="rounded-lg border bg-card p-4">
-              <h3 className="font-medium">搜索联想词 · {report.keyword}</h3>
-              <p className="mt-1 text-xs text-muted-foreground">来自 Amazon 搜索框，数据仅包含联想词。</p>
-              {report.suggestions.length ? (
-                <ul className="mt-3 flex flex-wrap gap-2">{report.suggestions.map((word) => <li key={word}><Badge variant="secondary">{word}</Badge></li>)}</ul>
-              ) : <p className="mt-3 text-sm text-muted-foreground">当前无可用结果。</p>}
-            </section>
-          )}
-        </article>
-      )}
+            {report.store_pages.length > 0 && !run && (
+              <section className="rounded-lg border bg-card p-4">
+                <h3 className="font-medium">店铺栏目 · {report.store_pages.length} 个</h3>
+                <ul className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                  {report.store_pages.map((page) => (
+                      <li key={page.url}>
+                        <Button className="h-auto min-h-9 w-full justify-between whitespace-normal py-2 text-left" variant="outline" disabled={loading} onClick={() => openRelated('store', page.url)}>
+                          <span className="min-w-0 break-words">
+                            <span className="block">{page.title_zh ?? page.title}</span>
+                            {page.title_zh && <span className="block text-xs font-normal text-muted-foreground" lang="en">{page.title}</span>}
+                          </span>
+                          <ArrowRight aria-hidden="true" />
+                        </Button>
+                      </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+
+            {report.keyword && (
+              <section className="rounded-lg border bg-card p-4">
+                <h3 className="font-medium">搜索联想词 · {report.keyword}</h3>
+                <p className="mt-1 text-xs text-muted-foreground">来自 Amazon 搜索框，数据仅包含联想词。</p>
+                {report.suggestions.length ? (
+                  <ul className="mt-3 flex flex-wrap gap-2">{report.suggestions.map((word) => <li key={word}><Badge variant="secondary">{word}</Badge></li>)}</ul>
+                ) : <p className="mt-3 text-sm text-muted-foreground">当前无可用结果。</p>}
+              </section>
+            )}
+          </article>
+        )}
+      </section>
+
+      <section id="research-panel-tools" aria-labelledby="research-nav-tools" hidden={panel !== 'tools'} className="min-w-0 rounded-xl border bg-card p-3 sm:p-5">
+        <AmazonScriptTools key={historyKey ?? 'anonymous'} historyKey={historyKey} keyword={keyword} source={mode === 'product' ? source : ''} />
+      </section>
+      <section id="research-panel-monitor" aria-labelledby="research-nav-monitor" hidden={panel !== 'monitor'} className="min-w-0 rounded-xl border bg-card p-3 sm:p-5">
+        <AmazonMonitor key={historyKey ?? 'anonymous'} active={panel === 'monitor'} source={mode === 'product' ? source : ''} />
+      </section>
+      <section id="research-panel-skills" aria-labelledby="research-nav-skills" hidden={panel !== 'skills'} className="min-w-0 rounded-xl border bg-card p-3 sm:p-5">
+        <AmazonSkills key={historyKey ?? 'anonymous'} active={panel === 'skills'} />
+      </section>
     </div>
   )
 }

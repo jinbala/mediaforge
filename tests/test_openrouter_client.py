@@ -24,7 +24,9 @@ async def test_model_maps_contain_only_specified_models():
 
 
 @pytest.mark.asyncio
-async def test_aspect_ratio_parsing():
+async def test_aspect_ratio_parsing(monkeypatch):
+    monkeypatch.setattr(get_settings(), "openrouter_api_format", "openrouter")
+    monkeypatch.setattr(get_settings(), "image_model_pro", "google/gemini-3.1-flash-image")
     client = OpenRouterClient(api_key="test")
     payload = await client._image_payload(
         prompt="p", model="pro", size="2K", aspect_ratio="1:1"
@@ -63,10 +65,17 @@ async def test_openai_image_format_with_and_without_references(
         return httpx.Response(200, json={"data": [{"b64_json": "aW1hZ2U="}]})
 
     product = tmp_path / "product.jpg"
+    detail = tmp_path / "detail.jpg"
     style = tmp_path / "style.jpg"
-    for path, color in [(product, "red"), (style, "blue")]:
-        with Image.new("RGB", (16, 16), color) as image:
+    for path, dimensions, color in [
+        (product, (1, 2048), "red"),
+        (detail, (16, 16), "lime"),
+        (style, (16, 16), "blue"),
+    ]:
+        with Image.new("RGB", dimensions, color) as image:
             image.save(path)
+    product_bytes = await relay.load_image_source(str(product))
+    detail_bytes = await relay.load_image_source(str(detail))
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         async def get_client():
             return client
@@ -76,7 +85,8 @@ async def test_openai_image_format_with_and_without_references(
         assert (
             await relay.generate_image(
                 "test prompt", model="fast", aspect_ratio="3:4",
-                product_image_path=str(product), ref_image_path=str(style),
+                product_image_path=product_bytes, ref_image_path=str(style),
+                additional_product_images=(("detail", detail_bytes),),
             )
             == b"image"
         )
@@ -91,13 +101,17 @@ async def test_openai_image_format_with_and_without_references(
     }
     assert edited.url.path == "/v1/images/edits"
     assert edited.headers["content-type"].startswith("multipart/form-data;")
-    assert edited.content.count(b'name="image[]"') == 2
+    assert edited.content.count(b'name="image[]"') == 3
     assert b"1024x1360" in edited.content
-    assert edited.content.index(b"SOURCE PRODUCT IMAGE") < edited.content.index(b"STYLE REFERENCE IMAGE")
+    assert (edited.content.index(b"SOURCE PRODUCT IMAGE")
+            < edited.content.index(b"supplemental detail photograph")
+            < edited.content.index(b"STYLE REFERENCE IMAGE"))
     parts = edited.content.split(b"Content-Type: image/jpeg\r\n\r\n")[1:]
     with Image.open(BytesIO(parts[0])) as image:
         assert image.getpixel((0, 0))[0] > 250
     with Image.open(BytesIO(parts[1])) as image:
+        assert image.getpixel((0, 0))[1] > 250
+    with Image.open(BytesIO(parts[2])) as image:
         assert image.getpixel((0, 0))[2] > 250
 
 

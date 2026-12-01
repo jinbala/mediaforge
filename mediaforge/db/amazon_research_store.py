@@ -8,6 +8,12 @@ from sqlalchemy.exc import IntegrityError
 
 from mediaforge.db.engine import get_session
 from mediaforge.db.tables import AmazonResearchRunTable as Run
+from mediaforge.models.amazon_product import (
+    ProductCosts,
+    ProductFinanceRevision,
+    ProductMediaReview,
+    ProductMediaReviewInput,
+)
 from mediaforge.models.amazon_research import AmazonResearchReport
 from mediaforge.models.amazon_research_run import (
     TRANSLATION_KEYS,
@@ -19,6 +25,7 @@ from mediaforge.models.amazon_research_run import (
 )
 from mediaforge.rag.amazon_store_analysis import archive, summarize_archive
 from mediaforge.rag.amazon_store_collection import page_id
+from mediaforge.workers.amazon_product_analysis import analyze_product, analyze_product_media
 
 LEASE = timedelta(seconds=120)
 QUEUE_WAIT = timedelta(minutes=5)
@@ -44,6 +51,13 @@ def _fingerprint(inputs: AmazonResearchRunRequest) -> str:
         payload.pop("context", None)
     if not inputs.supplemental_notes:
         payload.pop("supplemental_notes", None)
+    if not inputs.authorized_reviews:
+        payload.pop("authorized_reviews", None)
+    else:
+        # 新增可选字段不能改变已提交过的授权评论请求指纹。
+        for review in payload["authorized_reviews"]:
+            if review["helpful"] is None:
+                review.pop("helpful")
     # 旧店铺活跃任务的指纹不包含后来新增的类目参数。
     if inputs.mode == "store":
         payload.pop("category", None)
@@ -174,6 +188,86 @@ async def previous_run(
             ).order_by(Run.created_at.desc(), Run.id.desc()).limit(1)
         )
         return _view(row) if row else None
+
+
+async def save_media_review(
+    owner: tuple[UUID, UUID], run_id: UUID, review: ProductMediaReviewInput,
+) -> AmazonResearchRun | None:
+    async with get_session() as session:
+        row = await session.scalar(
+            select(Run).where(_owner(owner), Run.id == run_id).with_for_update()
+        )
+        if row is None:
+            return None
+        run = _view(row)
+        depth = run.snapshot.product_depth
+        page = depth.overview if depth else None
+        if run.status not in TERMINAL or page is None:
+            raise ResearchRunConflict("请等待单品采集结束并取得商品页媒体。")
+        rows = page.images if review.kind == "image" else page.videos
+        if (
+            review.collected_at != page.collected_at
+            or review.position > len(rows)
+            or rows[review.position - 1].url != review.media_url
+        ):
+            raise ResearchRunConflict("媒体快照已变更，请重新打开任务后审阅。")
+        # 绑定到本次采集的实际图位。锁住任务行，防止重试与审阅互相覆盖。
+        existing = next((
+            item for item in depth.media_reviews
+            if (item.kind, item.position) == (review.kind, review.position)
+        ), None)
+        if existing and existing.model_dump(exclude={"asin", "reviewed_at"}) == review.model_dump():
+            return run
+        now = datetime.now(UTC)
+        depth.media_reviews = [item for item in depth.media_reviews if item is not existing]
+        depth.media_reviews.append(
+            ProductMediaReview(**review.model_dump(), asin=page.product.asin, reviewed_at=now)
+        )
+        if depth.analysis:
+            media = analyze_product_media(depth, depth.analysis.image_plan)
+            depth.analysis.sections = [
+                media if item.req == media.req else item for item in depth.analysis.sections
+            ]
+        row.snapshot = run.snapshot.model_dump(mode="json")
+        row.updated_at = now
+        await session.flush()
+        return _view(row)
+
+
+async def save_product_costs(
+    owner: tuple[UUID, UUID], run_id: UUID, costs: ProductCosts,
+) -> AmazonResearchRun | None:
+    async with get_session() as session:
+        row = await session.scalar(
+            select(Run).where(_owner(owner), Run.id == run_id).with_for_update()
+        )
+        if row is None:
+            return None
+        run = _view(row)
+        depth = run.snapshot.product_depth
+        if (
+            run.mode != "product"
+            or run.status not in TERMINAL
+            or depth is None
+            or depth.overview is None
+        ):
+            raise ResearchRunConflict("请等待采集结束并取得单品商品页后再复算。")
+        if depth.finance_costs == costs and depth.analysis is not None:
+            return run
+        # 从同一份证据重算财务专题和决策，保留人工媒体审阅与原始采集时间。
+        previous_costs = depth.finance_costs if depth.finance_costs is not None else run.inputs.product_costs
+        previous_finance = depth.analysis.finance if depth.analysis is not None else None
+        now = datetime.now(UTC)
+        depth.finance_costs = costs
+        depth.analysis = analyze_product(depth, run.inputs.product_costs)
+        depth.finance_history = [*depth.finance_history[-19:], ProductFinanceRevision(
+            saved_at=now, attempt=run.attempt, previous_costs=previous_costs, costs=costs,
+            previous_finance=previous_finance, finance=depth.analysis.finance,
+        )]
+        row.snapshot = run.snapshot.model_dump(mode="json")
+        row.updated_at = now
+        await session.flush()
+        return _view(row)
 
 
 async def retry_run(

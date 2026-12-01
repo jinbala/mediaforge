@@ -36,7 +36,7 @@ MAX_SEARCH_ROWS = 30
 MAX_REVIEW_ROWS = 10
 MAX_GALLERY_ITEMS = 50
 MAX_REVIEW_SAMPLES = 16
-_REVIEW_STARS = {"one": 1, "two": 2, "three": 3}
+_REVIEW_STARS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
 _PRICE_CURRENCY = re.compile(
     r"(?<![A-Z])(?:CA?\$|US\$|AU?\$|SG?\$|\$|(?:CAD|USD|AUD|SGD|GBP|EUR|JPY)(?![A-Z]))"
     r"|[£€¥]",
@@ -315,6 +315,19 @@ def _parse_product_page(html: bytes, url: str, review_samples: str) -> ProductPa
     images = _product_images(soup)
     videos = _product_videos(soup)
     price_amount, currency = _amount(product.price)
+    # 只有页面明确标注的原价、购买框报价和优惠文字，才进入价格历史。
+    list_price, list_currency = _amount(_first_text(
+        soup, "#corePriceDisplay_desktop_feature_div .basisPrice .a-offscreen",
+        "#corePrice_feature_div .basisPrice .a-offscreen",
+    ))
+    featured_price, featured_currency = _amount(_first_text(
+        soup, "#price_inside_buybox", "#newBuyBoxPrice",
+        "#apex_desktop .apexPriceToPay .a-offscreen",
+    ))
+    promotion = _first_text(
+        soup, "#couponFeature .couponLabelText", "#dealBadgeSupportingText",
+        "#promoPriceBlockMessage_feature_div",
+    )
     collected_at = datetime.now(UTC)
     amazon_reviews, _ = _parse_reviews(html, url)
     reviews = amazon_reviews[:8]
@@ -336,6 +349,9 @@ def _parse_product_page(html: bytes, url: str, review_samples: str) -> ProductPa
         videos=videos,
         currency=currency,
         price_amount=price_amount,
+        list_price_amount=list_price if list_currency == "USD" else None,
+        featured_price_amount=featured_price if featured_currency == "USD" else None,
+        promotion=promotion,
         rating_distribution=_rating_distribution(soup),
         reviews=reviews,
         parent_asin=_parent_asin(soup, product.asin),

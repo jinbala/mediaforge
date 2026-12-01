@@ -36,18 +36,18 @@ class PpcInput(ToolInput):
     sources: list[Source] = Field(min_length=1, max_length=6)
 
 
-class RateSource(BaseModel):
+class RateEvidence(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version: Text
     effective_from: date
     effective_to: date
-    source_url: HttpUrl
+    source_url: HttpUrl | None = None
 
     @model_validator(mode="after")
     def validate_period(self):
         if self.effective_to < self.effective_from:
             raise ValueError("费率有效期结束日期不得早于开始日期。")
-        if (
+        if self.source_url is not None and (
             self.source_url.scheme != "https"
             or self.source_url.username
             or self.source_url.password
@@ -56,11 +56,16 @@ class RateSource(BaseModel):
         return self
 
 
+class RateSource(RateEvidence):
+    # 官方费率、关税和汇率仍使用可追溯到网页的来源。
+    source_url: HttpUrl
+
+
 class ServiceCharge(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: Text
     amount: Money
-    source: RateSource
+    source: RateEvidence
 
 
 class FbaInput(ToolInput):
@@ -207,7 +212,7 @@ class CostLine(BaseModel):
     name: str
     amount_usd: Decimal | None
     formula: str
-    source: RateSource | None = None
+    source: RateEvidence | None = None
     source_type: Literal["official", "manual", "calculated", "unknown"]
 
 

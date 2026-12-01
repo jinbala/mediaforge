@@ -1,25 +1,38 @@
 import csv
+import base64
+import binascii
 import io
 import json
 from pathlib import Path
+from uuid import UUID, uuid4
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.encoders import jsonable_encoder
 from loguru import logger
 from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
+from sqlalchemy import select
 
 from mediaforge.config import get_settings
+from mediaforge.db import product_import_store as imports
+from mediaforge.db.engine import get_engine
+from mediaforge.db.product_store import normalize_product_fields
+from mediaforge.db.tables import ProductTable
 from mediaforge.gateway.dependencies import get_tenant_only
 from mediaforge.gateway.middleware.rate_limit import limiter
+from mediaforge.models.amazon_image_reference import amazon_image_url
 from mediaforge.models.tenant import Tenant
+from mediaforge.rag.amazon_product_import import preview_amazon_gallery, preview_amazon_import
+from mediaforge.rag.amazon_research import AmazonFetchError, AmazonSourceError
 from mediaforge.rag.embeddings import DashScopeEmbeddingClient
 from mediaforge.rag.factory import get_vector_store
 from mediaforge.rag.models import RagResult
 from mediaforge.rag.product_share import MAX_GALLERY_IMAGES, ProductShareError, preview_product_share
+from mediaforge.storage import get_storage
 
 router = APIRouter(prefix="/api/v1/rag")
 
@@ -35,18 +48,46 @@ ALLOWED_CONTENT_TYPES = {
 class IngestResponse(BaseModel):
     accepted: int
     message: str
+    batch_id: UUID | None = None
+
+
+class IngestFieldChange(BaseModel):
+    field: str
+    previous: str | None
+    replacement: str | None
+
+
+class IngestOverwrite(BaseModel):
+    fields: list[IngestFieldChange]
+    existing_cover: bool
+    existing_gallery_count: int
 
 
 class IngestPreviewRow(BaseModel):
+    row_number: int
     product_id: str
     image_ref: str
     has_image_url: bool
     image_name: str
+    existing: bool = False
+    overwrite: IngestOverwrite | None = None
+
+
+class IngestIssue(BaseModel):
+    row_number: int
+    product_id: str
+    reason: str
 
 
 class IngestPreviewResponse(BaseModel):
     rows: list[IngestPreviewRow]
     skipped: int
+    issues: list[IngestIssue]
+    total: int
+    upload_limit: int
+
+
+_MAX_IMPORT_BYTES = 128 * 1024 * 1024
 
 
 class ProductLinkRequest(BaseModel):
@@ -58,6 +99,32 @@ class ProductLinkPreview(BaseModel):
     title: str
     image_data: str
     gallery_image_data: list[str] = Field(default_factory=list)
+
+
+class AmazonImportLink(BaseModel):
+    url: str = Field(min_length=1, max_length=2000)
+
+
+class AmazonImportProduct(BaseModel):
+    asin: str = Field(pattern=r"^[A-Z0-9]{10}$")
+    title: str = Field(min_length=1, max_length=500)
+    images: list[str] = Field(min_length=1, max_length=MAX_GALLERY_IMAGES)
+
+    @field_validator("images")
+    @classmethod
+    def validate_images(cls, images: list[str]) -> list[str]:
+        urls = []
+        for value in images:
+            if not (url := amazon_image_url(value)):
+                raise ValueError("仅可导入 Amazon 商品图片")
+            urls.append(url)
+        if len(set(urls)) != len(urls):
+            raise ValueError("同一商品不能重复选择同一张图片")
+        return urls
+
+
+class AmazonImportSelection(BaseModel):
+    products: list[AmazonImportProduct] = Field(min_length=1, max_length=100)
 
 
 class IngestStatusResponse(BaseModel):
@@ -92,7 +159,13 @@ def _parse_csv(content: bytes) -> list[dict]:
     reader = csv.DictReader(io.StringIO(text))
     reader.fieldnames = [header.strip() for header in (reader.fieldnames or [])]
     _check_headers(reader.fieldnames)
-    return list(reader)
+    result = []
+    while True:
+        row_number = reader.line_num + 1
+        row = next(reader, None)
+        if row is None:
+            return result
+        result.append({**row, "_row_number": row_number})
 
 
 def _parse_excel(content: bytes) -> list[dict]:
@@ -101,7 +174,10 @@ def _parse_excel(content: bytes) -> list[dict]:
         rows = wb.active.iter_rows(values_only=True)
         headers = [str(cell or "").strip() for cell in next(rows, ())]
         _check_headers(headers)
-        return [dict(zip(headers, row)) for row in rows if any(cell is not None for cell in row)]
+        return [
+            {**dict(zip(headers, row)), "_row_number": row_number}
+            for row_number, row in enumerate(rows, start=2) if any(cell is not None for cell in row)
+        ]
     finally:
         wb.close()
 
@@ -114,19 +190,31 @@ def _check_headers(headers: list[str]) -> None:
         raise ValueError(f"表格缺少必填列：{', '.join(sorted(missing))}")
 
 
-def _rows_to_items(rows: list[dict]) -> list[dict]:
-    seen: set[str] = set()
+def _rows_to_items(rows: list[dict]) -> tuple[list[dict], list[IngestIssue]]:
+    seen: dict[str, int] = {}
     clean: list[dict] = []
+    issues = []
     for row in rows:
         value = row.get("product_id")
         pid = str(value).strip() if value is not None else ""
-        if pid and pid not in seen:
-            seen.add(pid)
+        row_number = row["_row_number"]
+        if not pid or pid in seen or len(pid) > 210:
+            reason = f"SKU 重复，保留第 {seen[pid]} 行" if pid in seen else (
+                "SKU 超过 210 个字符" if pid else "SKU 为空"
+            )
+            issues.append(IngestIssue(row_number=row_number, product_id=pid, reason=reason))
+        else:
+            seen[pid] = row_number
+            try:
+                normalize_product_fields(row)
+            except (TypeError, ValueError, OverflowError):
+                issues.append(IngestIssue(row_number=row_number, product_id=pid, reason="销量必须填写整数"))
+                continue
             clean.append({**row, "product_id": pid})
-    return clean
+    return clean, issues
 
 
-async def _read_catalog(file: UploadFile) -> tuple[list[dict], int]:
+async def _read_catalog(file: UploadFile) -> tuple[list[dict], list[IngestIssue]]:
     filename = (file.filename or "").lower()
     ct = (file.content_type or "").split(";")[0].strip().lower()
     if filename.endswith(".xls"):
@@ -146,10 +234,7 @@ async def _read_catalog(file: UploadFile) -> tuple[list[dict], int]:
         raise HTTPException(422, "无法读取表格，请检查文件格式，或用 Excel 另存为 .xlsx 后重试。") from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    rows = _rows_to_items(parsed)
-    if not rows:
-        raise HTTPException(422, "表格里没有填写 SKU（product_id）的商品。")
-    return rows, len(parsed) - len(rows)
+    return _rows_to_items(parsed)
 
 
 def _image_filename(value: str) -> str:
@@ -160,6 +245,7 @@ def _image_reference(row: dict) -> IngestPreviewRow:
     ref = str(row.get("image_url") or row.get("image_path") or "").strip()
     has_image_url = ref.startswith(("http://", "https://", "data:"))
     return IngestPreviewRow(
+        row_number=row["_row_number"],
         product_id=row["product_id"],
         image_ref="表格内嵌图片" if ref.startswith("data:") else ref,
         has_image_url=has_image_url,
@@ -174,8 +260,51 @@ async def preview_products(
     file: UploadFile = File(...),
     tenant: Tenant = Depends(get_tenant_only),
 ) -> IngestPreviewResponse:
-    rows, skipped = await _read_catalog(file)
-    return IngestPreviewResponse(rows=[_image_reference(row) for row in rows], skipped=skipped)
+    rows, issues = await _read_catalog(file)
+    existing = await _existing_products(tenant, [row["product_id"] for row in rows])
+    preview = []
+    for row in rows:
+        item = _image_reference(row)
+        previous = existing.get(item.product_id)
+        if previous is not None:
+            item.existing = True
+            item.overwrite = IngestOverwrite(
+                fields=[
+                    IngestFieldChange(
+                        field=field,
+                        previous=None if previous[field] is None else str(previous[field]),
+                        replacement=None if value is None else str(value),
+                    )
+                    for field, value in normalize_product_fields(row).items() if previous[field] != value
+                ],
+                existing_cover=bool(previous["image_url"]),
+                existing_gallery_count=len(previous["gallery_image_urls"] or []),
+            )
+        preview.append(item)
+    return IngestPreviewResponse(
+        rows=preview, skipped=len(issues), issues=issues,
+        total=len(rows) + len(issues), upload_limit=_MAX_IMPORT_BYTES,
+    )
+
+
+async def _existing_products(tenant: Tenant, skus: list[str]) -> dict[str, dict]:
+    if not skus:
+        return {}
+    table = ProductTable.__table__
+    fields = [table.c[name] for name in normalize_product_fields({})]
+    existing = {}
+    async with get_engine().connect() as conn:
+        for start in range(0, len(skus), 1000):
+            document_ids = [f"{tenant.tenant_id}:{sku}" for sku in skus[start:start + 1000]]
+            result = await conn.execute(
+                select(table.c.sku_code, table.c.image_url, table.c.gallery_image_urls, *fields).where(
+                    table.c.tenant_id == tenant.tenant_id,
+                    table.c.visibility == "private",
+                    table.c.document_id.in_(document_ids),
+                )
+            )
+            existing.update((row["sku_code"], dict(row)) for row in result.mappings())
+    return existing
 
 
 @router.post("/ingest/link/preview", response_model=ProductLinkPreview)
@@ -189,6 +318,55 @@ async def preview_product_link(
         return ProductLinkPreview(**await preview_product_share(body.text))
     except ProductShareError as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/ingest/amazon/preview")
+@limiter.limit("15/minute")
+async def preview_amazon_products(
+    request: Request,
+    body: AmazonImportLink,
+    tenant: Tenant = Depends(get_tenant_only),
+):
+    try:
+        return await preview_amazon_import(body.url)
+    except (AmazonSourceError, AmazonFetchError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/ingest/amazon/gallery")
+@limiter.limit("30/minute")
+async def preview_amazon_product_gallery(
+    request: Request,
+    body: AmazonImportLink,
+    tenant: Tenant = Depends(get_tenant_only),
+):
+    try:
+        return await preview_amazon_gallery(body.url)
+    except (AmazonSourceError, AmazonFetchError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/ingest/amazon", response_model=IngestResponse)
+@limiter.limit("5/minute")
+async def ingest_amazon_products(
+    request: Request,
+    body: AmazonImportSelection,
+    tenant: Tenant = Depends(get_tenant_only),
+) -> IngestResponse:
+    if len({product.asin for product in body.products}) != len(body.products):
+        raise HTTPException(422, "同一商品不能重复导入。")
+    rows = [
+        {
+            "product_id": f"AMAZON-{product.asin}",
+            "description": f"{product.title.strip()}\nhttps://www.amazon.com/dp/{product.asin}",
+            "_row_number": index,
+            "_amazon_photos": product.images,
+        }
+        for index, product in enumerate(body.products, 1)
+    ]
+    batch_id = uuid4()
+    await imports.create_batch(batch_id, tenant.tenant_id, rows)
+    return IngestResponse(accepted=len(rows), batch_id=batch_id, message="已接收，正在后台导入选中的图片。")
 
 
 async def _embed_and_upsert(
@@ -216,9 +394,25 @@ async def ingest_products(
     file: UploadFile = File(...),
     images: list[UploadFile] = File(default=[]),
     image_assignments: str = Form(default="{}"),
+    only_valid: bool = Form(default=False),
+    included_skus: str = Form(default=""),
+    track_import: bool = Form(default=False),
     tenant: Tenant = Depends(get_tenant_only),
 ) -> IngestResponse:
     rows, _ = await _read_catalog(file)
+    if included_skus:
+        try:
+            selected = json.loads(included_skus)
+            if not isinstance(selected, list) or not all(isinstance(item, str) for item in selected):
+                raise ValueError
+        except ValueError as exc:
+            raise HTTPException(422, "商品范围格式不正确。") from exc
+        selected_skus = set(selected)
+        rows = [row for row in rows if row["product_id"] in selected_skus]
+        if len(rows) != len(selected_skus):
+            raise HTTPException(422, "表格与预览不一致，请重新预览。")
+    if not rows:
+        raise HTTPException(422, "表格里没有填写 SKU（product_id）的商品。")
     try:
         assignments = json.loads(image_assignments)
     except json.JSONDecodeError as exc:
@@ -238,6 +432,7 @@ async def ingest_products(
 
     image_files: dict[str, tuple[bytes, str]] = {}
     limit = get_settings().max_upload_size
+    total_bytes = 0
     for image in images:
         try:
             filename = _image_filename(image.filename or "")
@@ -246,27 +441,33 @@ async def ingest_products(
             image_content = await image.read(limit + 1)
             if len(image_content) > limit:
                 raise HTTPException(413, "图片超过上传大小限制。")
+            total_bytes += len(image_content)
+            if total_bytes > _MAX_IMPORT_BYTES:
+                raise HTTPException(413, "本批图片超过 128 MB，请分批提交。")
             ext = Path(filename).suffix or ".jpg"
             image_files[filename.lower()] = (image_content, ext)
         finally:
             await image.close()
 
     missing_images: list[str] = []
+    valid_rows: list[dict] = []
     for row in rows:
         reference = _image_reference(row)
         assigned = assignments.get(reference.product_id)
         if assigned is None and reference.has_image_url:
+            valid_rows.append(row)
             continue
         names = assigned if assigned is not None else [reference.image_name]
         missing = [name for name in names if name not in image_files]
         if not missing:
+            valid_rows.append(row)
             row.update(image_url="", image_path=names[0])
             if len(names) > 1:
                 row["gallery_image_paths"] = names[1:]
         else:
             label = "、".join(missing) or reference.image_ref or "未填写图片文件名"
             missing_images.append(f"{reference.product_id}（{label}）")
-    if missing_images:
+    if missing_images and (not only_valid or not valid_rows):
         preview = "；".join(missing_images[:10])
         suffix = f"；另有 {len(missing_images) - 10} 条" if len(missing_images) > 10 else ""
         raise HTTPException(
@@ -274,17 +475,90 @@ async def ingest_products(
             detail=f"以下商品没有匹配到上传图片：{preview}{suffix}",
         )
 
-    background_tasks.add_task(
-        _embed_and_upsert,
-        rows,
-        str(tenant.tenant_id),
-        image_files,
-    )
+    batch_id = None
+    if track_import:
+        batch_id = uuid4()
+        await _stage_product_rows(batch_id, tenant.tenant_id, valid_rows, image_files)
+        await imports.create_batch(batch_id, tenant.tenant_id, jsonable_encoder(valid_rows))
+    else:
+        background_tasks.add_task(_embed_and_upsert, valid_rows, str(tenant.tenant_id), image_files)
 
     return IngestResponse(
-        accepted=len(rows),
-        message=f"Accepted {len(rows)} products. Embedding and indexing in background.",
+        accepted=len(valid_rows),
+        batch_id=batch_id,
+        message=f"Accepted {len(valid_rows)} products. Embedding and indexing in background.",
     )
+
+
+async def _stage_product_rows(
+    batch_id: UUID, tenant_id: UUID, rows: list[dict], images: dict[str, tuple[bytes, str]],
+) -> None:
+    storage = get_storage()
+    staged: dict[str, dict[str, str]] = {}
+
+    async def store_photo(content: bytes, ext: str) -> dict[str, str]:
+        key = f"internal/product-imports/{tenant_id}/{batch_id}/{uuid4()}"
+        try:
+            await storage.put_internal(key, content)
+        except Exception as exc:
+            raise HTTPException(503, "商品照片暂存失败，请检查存图服务后重新提交。") from exc
+        return {"key": key, "ext": ext}
+
+    for row in rows:
+        files = []
+        gallery = row.get("gallery_image_paths")
+        names = [str(row.get("image_path") or ""), *(gallery if isinstance(gallery, list) else [])]
+        if not row.get("image_url"):
+            for name in names:
+                if name not in staged:
+                    staged[name] = await store_photo(*images[name])
+                files.append(staged[name])
+        elif str(row["image_url"]).startswith("data:"):
+            header, _, encoded = row["image_url"].partition(",")
+            allowed = {"data:image/jpeg;base64": ".jpg", "data:image/png;base64": ".png",
+                       "data:image/webp;base64": ".webp", "data:image/gif;base64": ".gif"}
+            try:
+                if header not in allowed:
+                    raise ValueError
+                files.append(await store_photo(base64.b64decode(encoded, validate=True), allowed[header]))
+            except (binascii.Error, ValueError) as exc:
+                raise HTTPException(422, "表格内嵌图片格式无法读取") from exc
+            row["image_url"] = ""
+        row["_staged_photos"] = files
+
+
+@router.get("/imports")
+async def list_product_imports(
+    offset: int = Query(0, ge=0, le=10000),
+    tenant: Tenant = Depends(get_tenant_only),
+):
+    return await imports.list_batches(tenant.tenant_id, offset)
+
+
+@router.get("/imports/{batch_id}")
+async def get_product_import(
+    batch_id: UUID,
+    offset: int = Query(0, ge=0, le=10000),
+    tenant: Tenant = Depends(get_tenant_only),
+):
+    result = await imports.get_batch(tenant.tenant_id, batch_id, offset)
+    if result is None:
+        raise HTTPException(404, "导入批次不存在或无法访问")
+    return result
+
+
+class ProductImportRetry(BaseModel):
+    sku: str = Field(min_length=1, max_length=255)
+
+
+@router.post("/imports/{batch_id}/retry", status_code=202)
+async def retry_product_import_row(
+    batch_id: UUID, body: ProductImportRetry,
+    tenant: Tenant = Depends(get_tenant_only),
+):
+    if not await imports.retry_row(tenant.tenant_id, batch_id, body.sku):
+        raise HTTPException(409, "此行不可重试，请刷新导入状态")
+    return {"status": "pending"}
 
 
 @router.get("/status", response_model=IngestStatusResponse)

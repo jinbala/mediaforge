@@ -2,9 +2,9 @@ import type { ReactNode } from 'react'
 import { amazonTime } from '@/lib/amazon-research'
 import { fieldLabels, tiers, type ProductEvidence, type ScriptResult } from '@/lib/amazon-script-tools'
 
-export function EvidenceLink({ href, children }: { href: string; children: ReactNode }) {
+export function EvidenceLink({ href, children }: { href?: string | null; children: ReactNode }) {
   // 浏览器历史可能来自旧数据，链接也只允许无凭证的 HTTPS 地址。
-  const url = URL.canParse(href) ? new URL(href) : null
+  const url = href && URL.canParse(href) ? new URL(href) : null
   if (!url || url.protocol !== 'https:' || url.username || url.password) return <>{children}</>
   return <a className="text-primary underline-offset-2 hover:underline" target="_blank" rel="noreferrer" href={url.href}>{children}</a>
 }

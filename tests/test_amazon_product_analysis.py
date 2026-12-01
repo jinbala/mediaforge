@@ -188,6 +188,11 @@ def test_report_uses_query_positions_source_aware_reviews_and_original_listing_t
     review = report.sections[3]
     assert any(row[0] == "材质与触感" and row[1] == 2 for row in review.tables[1].rows)
     assert any(row[-1] == "https://www.amazon.com/review/r3" for row in review.tables[2].rows)
+    follow_up = next(table for table in review.tables if table.title == "根因验证与改进草案")
+    assert follow_up.rows[0][:3] == [1, "材质与触感", 2]
+    assert "成分、厚度和触感" in follow_up.rows[0][-1]
+    shared = next(table for table in review.tables if table.title == "共享评论池证据")
+    assert shared.rows == []
     assert report.sections[4].tables[0].rows
     assert "可核验" in report.listing.title
     assert "Cotton fabric" not in " ".join(report.listing.bullets)

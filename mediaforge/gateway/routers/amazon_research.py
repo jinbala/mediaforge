@@ -2,16 +2,27 @@ from datetime import datetime
 from time import monotonic
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from kombu.exceptions import OperationalError
 from loguru import logger
 from redis.exceptions import RedisError
 from starlette.concurrency import run_in_threadpool
 
+from mediaforge.db import amazon_monitor_store as monitors
 from mediaforge.db import amazon_research_store as store
+from mediaforge.db import research_image_brief_store as briefs
+from mediaforge.db import research_workspace_store as workspace
 from mediaforge.gateway.dependencies import get_current_principal, get_tenant_only
 from mediaforge.gateway.middleware.rate_limit import limiter
 from mediaforge.models.amazon_category import CategoryInputs
+from mediaforge.models.amazon_monitor import (
+    MonitorHistory,
+    MonitorRequest,
+    MonitorStateUpdate,
+    MonitorTarget,
+    MonitorThresholds,
+)
+from mediaforge.models.amazon_product import ProductCosts, ProductMediaReviewInput
 from mediaforge.models.amazon_research import AmazonResearchReport, AmazonResearchRequest
 from mediaforge.models.amazon_research_comparison import ResearchRunComparison
 from mediaforge.models.amazon_research_export import ResearchEvidenceBundle, ResearchReportIndex
@@ -33,6 +44,8 @@ from mediaforge.models.amazon_script_tools import (
 )
 from mediaforge.models.amazon_skills import SkillDefinition, SkillId, SkillReport, SkillRequest
 from mediaforge.models.tenant import Tenant
+from mediaforge.models.research_image_brief import ResearchImageBrief, ResearchImageBriefInput
+from mediaforge.models.research_workspace import CandidateDecision, CandidateSource, ResearchCandidate, SavedToolResult, ToolDownload
 from mediaforge.models.user import User
 from mediaforge.orchestrator.tasks import process_amazon_research
 from mediaforge.rag.amazon_category_collection import board_identity, normalize_board
@@ -42,6 +55,7 @@ from mediaforge.rag.amazon_research import (
     amazon_public_client,
     normalize_source,
     run_amazon_research,
+    search_url,
 )
 from mediaforge.rag.amazon_script_samples import lookup_hs, sample_keywords, sample_products
 from mediaforge.rag.amazon_store_collection import collect_market_listing
@@ -131,6 +145,108 @@ def _owner(principal: tuple[User, Tenant]) -> tuple[UUID, UUID]:
     return tenant.tenant_id, user.user_id
 
 
+@router.post("/amazon/runs/{run_id}/image-briefs", response_model=ResearchImageBrief, status_code=201)
+async def create_image_brief(
+    run_id: UUID, body: ResearchImageBriefInput,
+    principal: tuple[User, Tenant] = Depends(get_current_principal),
+) -> ResearchImageBrief:
+    brief = await briefs.create_brief(_owner(principal), run_id, body)
+    if brief is None:
+        raise HTTPException(404, "调研记录不存在或无法访问")
+    return brief
+
+
+@router.get("/amazon/image-briefs", response_model=list[ResearchImageBrief])
+async def list_image_briefs(
+    run_id: UUID | None = None,
+    offset: int = Query(0, ge=0, le=10000),
+    principal: tuple[User, Tenant] = Depends(get_current_principal),
+) -> list[ResearchImageBrief]:
+    return await briefs.list_briefs(_owner(principal), run_id=run_id, offset=offset)
+
+
+@router.get("/amazon/image-briefs/{brief_id}", response_model=ResearchImageBrief)
+async def get_image_brief(
+    brief_id: UUID, principal: tuple[User, Tenant] = Depends(get_current_principal),
+) -> ResearchImageBrief:
+    result = await briefs.list_briefs(_owner(principal), brief_id=brief_id, limit=1)
+    if not result:
+        raise HTTPException(404, "图片需求不存在或无法访问")
+    return result[0]
+
+
+@router.get("/amazon/monitors", response_model=list[MonitorTarget])
+async def list_amazon_monitors(
+    principal: tuple[User, Tenant] = Depends(get_current_principal),
+) -> list[MonitorTarget]:
+    return await monitors.list_targets(_owner(principal))
+
+
+@router.post("/amazon/monitors", response_model=MonitorTarget)
+@limiter.limit("8/minute")
+async def add_amazon_monitor(
+    request: Request,
+    body: MonitorRequest,
+    principal: tuple[User, Tenant] = Depends(get_current_principal),
+) -> MonitorTarget:
+    owner = _owner(principal)
+    try:
+        asin = normalize_source("product", body.source).rsplit("/", 1)[-1]
+        keyword = " ".join(body.keyword.split())
+        if keyword:
+            search_url(keyword)
+        return await monitors.create_target(owner, asin, keyword)
+    except AmazonSourceError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except monitors.MonitorLimit as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=403, detail="监控功能需要有效的账号。") from exc
+
+
+@router.get("/amazon/monitors/{monitor_id}", response_model=MonitorHistory)
+async def get_amazon_monitor(
+    monitor_id: UUID,
+    principal: tuple[User, Tenant] = Depends(get_current_principal),
+) -> MonitorHistory:
+    history = await monitors.get_history(_owner(principal), monitor_id)
+    if history is None:
+        raise HTTPException(status_code=404, detail="未找到监控目标。")
+    return history
+
+
+@router.put("/amazon/monitors/{monitor_id}", response_model=MonitorTarget)
+async def update_amazon_monitor(
+    monitor_id: UUID,
+    body: MonitorStateUpdate,
+    principal: tuple[User, Tenant] = Depends(get_current_principal),
+) -> MonitorTarget:
+    target = await monitors.set_enabled(_owner(principal), monitor_id, body.enabled)
+    if target is None:
+        raise HTTPException(status_code=404, detail="未找到监控目标。")
+    return target
+
+
+@router.put("/amazon/monitors/{monitor_id}/thresholds", response_model=MonitorTarget)
+async def update_amazon_monitor_thresholds(
+    monitor_id: UUID, body: MonitorThresholds,
+    principal=Depends(get_current_principal),
+):
+    target = await monitors.set_thresholds(_owner(principal), monitor_id, body)
+    if target is None:
+        raise HTTPException(status_code=404, detail="监控目标不存在")
+    return target
+
+
+@router.delete("/amazon/monitors/{monitor_id}", status_code=204)
+async def remove_amazon_monitor(
+    monitor_id: UUID,
+    principal: tuple[User, Tenant] = Depends(get_current_principal),
+) -> None:
+    if not await monitors.delete_target(_owner(principal), monitor_id):
+        raise HTTPException(status_code=404, detail="未找到监控目标。")
+
+
 async def _owned_run(owner: tuple[UUID, UUID], run_id: UUID) -> AmazonResearchRun:
     run = await store.get_run(owner, run_id)
     if run is None:
@@ -141,8 +257,90 @@ async def _owned_run(owner: tuple[UUID, UUID], run_id: UUID) -> AmazonResearchRu
 def _has_sample(run: AmazonResearchRun, asin: str | None) -> bool:
     return bool(asin and (
         asin in run.snapshot.asin_sources
-        or (run.report and any(item.asin == asin for item in run.report.listings))
+        or (run.report and (
+            (run.report.product and run.report.product.asin == asin)
+            or any(item.asin == asin for item in run.report.listings)
+        ))
     ))
+
+
+@router.get("/amazon/candidates", response_model=list[ResearchCandidate])
+async def list_candidates(offset: int = Query(0, ge=0), principal=Depends(get_current_principal)):
+    return await workspace.list_entries(_owner(principal), "candidate", offset)
+
+
+@router.post("/amazon/runs/{run_id}/candidates/{asin}", response_model=ResearchCandidate)
+async def add_candidate(run_id: UUID, asin: str = Path(pattern=r"^[A-Z0-9]{10}$"), principal=Depends(get_current_principal)):
+    owner = _owner(principal)
+    run = await _owned_run(owner, run_id)
+    if not _has_sample(run, asin):
+        raise HTTPException(422, "该 ASIN 不在这次调研的样本中")
+    report = run.report
+    listing = report.product if report and report.product and report.product.asin == asin else next(
+        (item for item in report.listings if item.asin == asin), None,
+    ) if report else None
+    depth = run.snapshot.product_depth
+    finance = depth.analysis.finance if depth and depth.analysis else None
+    collection = build_evidence_bundle(run).collection_range
+    source = CandidateSource(
+        run_id=run.id, attempt=run.attempt, mode=run.mode, site=run.snapshot.site,
+        url=run.canonical_source, collected_at=report.collected_at if report else collection.collected_to,
+        sources_observed=collection.observed_source_count, sample_count=collection.unique_asin_count,
+        facts=listing.model_dump(mode="json", include={"asin", "title", "price", "rating", "rating_count"}) if listing else {},
+        assumptions={"costs": (depth.finance_costs or run.inputs.product_costs).model_dump(mode="json")
+                     if depth and (depth.finance_costs or run.inputs.product_costs) else None,
+                     "currency": run.snapshot.currency, "finance": finance.assumptions if finance else []},
+        missing=[*(report.warnings if report else []), *(finance.missing if finance else ["缺少单品成本情景"])],
+    ).model_dump(mode="json")
+
+    def add_source(data: dict) -> dict:
+        candidate = data or ResearchCandidate(asin=asin, sources=[]).model_dump(mode="json")
+        if source not in candidate["sources"]:
+            if len(candidate["sources"]) >= 100:
+                raise HTTPException(409, "该候选已保存 100 份证据，请先导出留档")
+            candidate["sources"] = [*candidate["sources"], source]
+        return candidate
+
+    return await workspace.update_entry(owner, "candidate", asin, add_source, create=True)
+
+
+@router.put("/amazon/candidates/{asin}", response_model=ResearchCandidate)
+async def decide_candidate(body: CandidateDecision, asin: str = Path(pattern=r"^[A-Z0-9]{10}$"), principal=Depends(get_current_principal)):
+    updated = await workspace.update_entry(_owner(principal), "candidate", asin, lambda data: {**data, **body.model_dump()})
+    if updated is None:
+        raise HTTPException(404, "找不到该候选商品")
+    return updated
+
+
+@router.get("/amazon/tool-projects")
+async def list_tool_projects(offset: int = Query(0, ge=0), principal=Depends(get_current_principal)):
+    return await workspace.list_entries(_owner(principal), "tool", offset)
+
+
+@router.put("/amazon/tool-projects")
+async def save_tool_project(body: SavedToolResult, principal=Depends(get_current_principal)):
+    project = body.project.strip()
+    if not project or body.inputs.tool != body.report.tool or len(body.model_dump_json()) > 512_000:
+        raise HTTPException(422, "请填写项目名，并使用同一个工具的输入及报告")
+    payload = body.model_dump(mode="json")
+    payload["project"] = project
+    return await workspace.update_entry(
+        _owner(principal), "tool", f"{project}:{body.report.report_id}",
+        lambda data: {**payload, "downloads": data.get("downloads", [])}, create=True,
+    )
+
+
+@router.post("/amazon/tool-projects/download")
+async def record_tool_download(body: ToolDownload, principal=Depends(get_current_principal)):
+    from mediaforge.db.tables import now_utc
+
+    def record(data: dict) -> dict:
+        return {**data, "downloads": [*data.get("downloads", [])[-99:], now_utc().isoformat()]}
+
+    updated = await workspace.update_entry(_owner(principal), "tool", f"{body.project}:{body.report_id}", record)
+    if updated is None:
+        raise HTTPException(404, "找不到该项目报告")
+    return updated
 
 
 async def _enqueue(run: AmazonResearchRun, owner: tuple[UUID, UUID]) -> AmazonResearchRun:
@@ -171,6 +369,8 @@ async def submit_amazon_run(
 ) -> AmazonResearchRun:
     owner = _owner(principal)
     try:
+        if body.mode != "product" and body.authorized_reviews:
+            raise AmazonSourceError("授权评论仅用于单品调研任务。")
         if body.mode != "product" and body.product_costs is not None:
             raise AmazonSourceError("单品成本仅用于单品调研任务。")
         if body.mode == "bestsellers":
@@ -220,6 +420,36 @@ async def get_amazon_run(
     principal: tuple[User, Tenant] = Depends(get_current_principal),
 ) -> AmazonResearchRun:
     return await _owned_run(_owner(principal), run_id)
+
+
+@router.put("/amazon/runs/{run_id}/media-review", response_model=AmazonResearchRun)
+async def review_amazon_media(
+    run_id: UUID,
+    body: ProductMediaReviewInput,
+    principal: tuple[User, Tenant] = Depends(get_current_principal),
+) -> AmazonResearchRun:
+    try:
+        run = await store.save_media_review(_owner(principal), run_id, body)
+    except store.ResearchRunConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if run is None:
+        raise HTTPException(status_code=404, detail="未找到调研任务。")
+    return run
+
+
+@router.put("/amazon/runs/{run_id}/product-costs", response_model=AmazonResearchRun)
+async def recalculate_amazon_product(
+    run_id: UUID,
+    body: ProductCosts,
+    principal: tuple[User, Tenant] = Depends(get_current_principal),
+) -> AmazonResearchRun:
+    try:
+        run = await store.save_product_costs(_owner(principal), run_id, body)
+    except store.ResearchRunConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if run is None:
+        raise HTTPException(status_code=404, detail="未找到调研任务。")
+    return run
 
 
 @router.get("/amazon/runs/{run_id}/reports", response_model=ResearchReportIndex)

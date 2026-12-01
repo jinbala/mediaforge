@@ -47,13 +47,28 @@ async def test_provider_settings_isolate_tenants_and_keep_key_private(db_engine,
     body = {"base_url": "https://relay.example/v1/", "api_format": "openai", "model_alias": "pro", "model_id": "custom/image-1"}
 
     def catalog(request):
+        assert request.method == "GET"
+        if request.url.path == "/v1/images/models":
+            return httpx.Response(200, json={"data": [{
+                "id": "custom/image-1",
+                "architecture": {"input_modalities": ["text", "image"]},
+                "supported_parameters": {
+                    "resolution": {"type": "enum", "values": ["1K", "2K", key]},
+                    "aspect_ratio": {"type": "enum", "values": ["1:1"]},
+                },
+                "detail": key,
+            }]})
         assert str(request.url) == "https://relay.example/v1/models"
         if request.headers["Authorization"] == "Bearer fixture-rejected-key":
             return httpx.Response(401, json={"error": "fixture-rejected-key"})
         if request.headers["Authorization"] == f"Bearer {alternate_key}":
             return httpx.Response(200, json={"data": [{"id": "custom/image-alternate"}]})
         assert request.headers["Authorization"] == f"Bearer {key}"
-        return httpx.Response(200, json={"data": [{"id": "custom/image-1"}, {"id": "custom/image-2"}]})
+        return httpx.Response(200, json={"data": [
+            {"id": "custom/image-1"},
+            {"id": "custom/image-2", "supported_sizes": ["1024x1024"], "supported_qualities": ["medium"],
+             "supports_reference_images": False},
+        ]})
 
     monkeypatch.setattr(image_provider, "PublicProviderTransport", lambda: httpx.MockTransport(catalog))
     try:
@@ -67,6 +82,25 @@ async def test_provider_settings_isolate_tenants_and_keep_key_private(db_engine,
             assert response.status_code == 200 and key not in response.text
             assert response.json()["connection"]["base_url"] == "https://relay.example/v1"
             assert (await client.post(f"{path}/models", json=body)).json()["model_ids"] == ["custom/image-1", "custom/image-2"]
+            assert (await client.post(f"{path}/models", json=body)).json()["capabilities"] == {
+                "listed": True, "tier_parameter": "quality", "tiers": {"1K": None, "2K": None, "4K": None},
+                "requested_dimensions": "1024x1024", "shape_supported": None, "reference_images": None,
+            }
+            dimensions = await client.post(f"{path}/models", json={**body, "model_id": "custom/image-2", "aspect_ratio": "4:1"})
+            assert dimensions.json()["capabilities"] == {
+                "listed": True, "tier_parameter": "quality", "tiers": {"1K": False, "2K": True, "4K": False},
+                "requested_dimensions": "3072x1024", "shape_supported": False, "reference_images": False,
+            }
+            missing = await client.post(f"{path}/models", json={**body, "model_id": "missing"})
+            assert missing.json()["capabilities"] == {"listed": False}
+            openrouter = await client.post(f"{path}/models", json={
+                **body, "api_format": "openrouter", "api_key": key, "aspect_ratio": "3:4",
+            })
+            assert openrouter.status_code == 200 and key not in openrouter.text
+            assert openrouter.json()["capabilities"] == {
+                "listed": True, "tier_parameter": "resolution", "tiers": {"1K": True, "2K": True, "4K": False},
+                "requested_dimensions": None, "shape_supported": False, "reference_images": True,
+            }
             rejected = await client.post(f"{path}/models", json={**body, "api_key": "fixture-rejected-key"})
             assert rejected.status_code == 502 and "401" in rejected.json()["detail"]
             assert "fixture-rejected-key" not in rejected.text

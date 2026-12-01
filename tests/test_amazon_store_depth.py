@@ -118,6 +118,7 @@ async def api(monkeypatch, db_engine):
         return []
 
     monkeypatch.setattr(run_store, "get_session", session)
+    monkeypatch.setattr(router.briefs, "get_session", session)
     monkeypatch.setattr(router.process_amazon_research, "apply_async", register)
     monkeypatch.setattr(pipeline, "localize_research_fields", translate)
     app.dependency_overrides[get_current_principal] = principal

@@ -27,8 +27,8 @@ export function resolveTaskAssets(assets: Asset[]) {
     const previous = results.get(key)
     if (!previous) {
       results.set(key, asset)
-    } else if (asset.status === 'success' || (
-      previous.status !== 'success' && Date.parse(asset.created_at) >= Date.parse(previous.created_at)
+    } else if ((asset.status === 'success' && asset.review_decision !== 'revise') || (
+      (previous.status !== 'success' || previous.review_decision === 'revise') && Date.parse(asset.created_at) >= Date.parse(previous.created_at)
     )) {
       results.set(key, asset)
       attempts.push(previous)

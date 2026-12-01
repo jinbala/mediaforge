@@ -8,6 +8,19 @@ import { Button } from '@/components/ui/button'
 
 const publicPaths = ['/login', '/signup']
 
+function loginLink() {
+  const { pathname, search, hash } = window.location
+  return `/login?next=${encodeURIComponent(pathname + search + hash)}`
+}
+
+function afterLogin() {
+  const next = new URLSearchParams(window.location.search).get('next')
+  if (!next || !next.startsWith('/') || next.startsWith('//') || /[\\\u0000-\u0020]/.test(next)) return '/dashboard'
+  const destination = new URL(next, window.location.origin)
+  if (destination.origin !== window.location.origin || publicPaths.includes(destination.pathname.replace(/\/$/, ''))) return '/dashboard'
+  return destination.pathname + destination.search + destination.hash
+}
+
 export function RouteGuard({ children }: { children: React.ReactNode }) {
   const router = useRouter()
   const pathname = usePathname()
@@ -22,12 +35,12 @@ export function RouteGuard({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!mounted || !hasHydrated) return
     if (isAuthenticated && isPublic) {
-      router.replace('/dashboard')
+      router.replace(afterLogin())
     }
     if (!isAuthenticated && !isPublic) {
-      router.replace('/login')
+      router.replace(loginLink())
     }
-  }, [isAuthenticated, isPublic, hasHydrated, mounted, router])
+  }, [isAuthenticated, isPublic, hasHydrated, mounted, pathname, router])
 
   if (isPublic) {
     if (isAuthenticated) return <Loading />
@@ -42,7 +55,7 @@ export function RouteGuard({ children }: { children: React.ReactNode }) {
     return (
       <div className="flex h-screen flex-col items-center justify-center gap-4 bg-background p-4 text-center">
         <p className="text-destructive">需要身份验证</p>
-        <Button onClick={() => router.replace('/login')}>前往登录</Button>
+        <Button onClick={() => router.replace(loginLink())}>前往登录</Button>
       </div>
     )
   }

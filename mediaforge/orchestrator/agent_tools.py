@@ -269,6 +269,10 @@ class GetAgentCapabilitiesTool(BaseTool):
 
 class SubmitGenerationInput(BaseModel):
     sku_id: str = Field(default="", description="商品 SKU；已有可信会话商品上下文时可省略")
+    additional_sku_ids: list[str] = Field(
+        default_factory=list, max_length=9,
+        description="同批其余商品库的准确 SKU 编码，必须来自用户选择；共用本次平台、模型与图位配置",
+    )
     product_image_url: str = Field(default="", description="商品原图 URL；已有可信会话商品上下文时可省略")
     product_name: str = Field(default="", description="商品名称；已有可信会话商品上下文时可省略")
     category: str = Field(default="", description="商品品类；已有可信会话商品上下文时可省略")
@@ -347,12 +351,15 @@ class SubmitGenerationJobTool(BaseTool):
 
     async def _arun(self, **kwargs) -> str:
         from mediaforge.config import get_settings
+        from mediaforge.db.product_catalog import find_visible_products, product_scope
         from mediaforge.db.redis_client import get_redis
         from mediaforge.models.job import BatchSubmitPayload, SkuInput
         from mediaforge.workers.platform_rules import infer_market
 
         try:
-            from sqlalchemy import case, or_, select
+            from datetime import UTC, datetime
+
+            from sqlalchemy import case, select
 
             from mediaforge.db.engine import get_engine
             from mediaforge.db.tables import AgentSessionTable, ProductTable
@@ -393,10 +400,8 @@ class SubmitGenerationJobTool(BaseTool):
                 kwargs["sku_id"] = selected_product["sku_code"]
 
             table = ProductTable.__table__
-            visible = or_(
-                table.c.visibility == "global",
-                table.c.tenant_id == uuid.UUID(self.tenant_id),
-            )
+            tenant_uuid = uuid.UUID(self.tenant_id)
+            visible = product_scope("all", tenant_uuid)
             trusted_product = None
             if not use_uploaded:
                 async with get_engine().connect() as connection:
@@ -467,6 +472,23 @@ class SubmitGenerationJobTool(BaseTool):
                 video_model="veo",
                 priority=kwargs.get("priority", "normal"),
             )
+            primary = payload.skus[0]
+            additional_skus = dict.fromkeys(str(code).strip() for code in kwargs.get("additional_sku_ids", ()))
+            for code in additional_skus:
+                if code == primary.sku_id:
+                    continue
+                matches = await find_visible_products(tenant_uuid, sku_code=code) if code else []
+                if len(matches) != 1 or not matches[0]["image_url"]:
+                    return tool_error("INVALID_PRODUCT_SOURCE", f"请核对商品库中的 SKU {code!r}，需唯一匹配并有原图。")
+                product = matches[0]
+                payload.skus.append(SkuInput.model_validate({
+                    **primary.model_dump(),
+                    "sku_id": code,
+                    "product_name": code,
+                    "product_image_url": product["image_url"],
+                    "category": product["category"],
+                    "source_product_id": product["document_id"],
+                }))
             confirmation_id = str(uuid.uuid4())
             pending = {
                 "tenant_id": self.tenant_id,
@@ -486,10 +508,11 @@ class SubmitGenerationJobTool(BaseTool):
                 "agent_temperature": settings.agent_temperature,
             }
             pending["agent_release"] = agent_release
+            pending["expires_at"] = datetime.now(UTC).timestamp() + settings.agent_confirmation_ttl_seconds
             redis = await get_redis()
             await redis.setex(
                 f"agent:confirmation:{self.tenant_id}:{self.user_id}:{confirmation_id}",
-                settings.agent_confirmation_ttl_seconds,
+                max(settings.agent_confirmation_ttl_seconds, 86_400),
                 json.dumps(pending, ensure_ascii=False),
             )
             from mediaforge.db.audit_store import audit
@@ -514,6 +537,7 @@ class SubmitGenerationJobTool(BaseTool):
                     "summary": {
                         "sku_id": sku.sku_id,
                         "product_name": sku.product_name,
+                        "skus": [{"sku_id": item.sku_id, "product_name": item.product_name} for item in payload.skus],
                         "platforms": sku.target_platforms,
                         "output_types": sku.output_types,
                         "image_model": payload.image_model.value,

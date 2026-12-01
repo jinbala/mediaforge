@@ -1,11 +1,13 @@
 'use client'
 
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { cn } from '@/lib/utils'
 
-export function ProductPhotoGallery({ images, imageClassName }: {
+export function ProductPhotoGallery({ images, imageClassName, onImageSelect, renderActions }: {
   images: string[]
   imageClassName?: string
+  onImageSelect?: (image: string) => void
+  renderActions?: (image: string) => ReactNode
 }) {
   const [selected, setSelected] = useState<string>()
   const photos = [...new Set(images.filter(Boolean))]
@@ -24,12 +26,16 @@ export function ProductPhotoGallery({ images, imageClassName }: {
             <button key={photo} type="button" aria-pressed={photo === active}
               aria-label={index === 0 ? '查看主图' : `查看第 ${index + 1} 张图`}
               className={cn('size-14 shrink-0 overflow-hidden rounded border-2 bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary', photo === active ? 'border-primary' : 'border-transparent hover:border-muted-foreground')}
-              onClick={() => setSelected(photo)}>
+              onClick={() => {
+                setSelected(photo)
+                onImageSelect?.(photo)
+              }}>
               <img src={photo} alt="" className="h-full w-full object-cover" />
             </button>
           ))}
         </div>
       )}
+      {renderActions?.(active)}
     </div>
   )
 }

@@ -1,7 +1,8 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
-import { AlertTriangle, Check, CheckCircle2, Download, FileSpreadsheet, FolderOpen, ImageIcon, Link2, Loader2, Plus, UploadCloud } from 'lucide-react'
+import { AlertTriangle, Check, CheckCircle2, Download, FileSpreadsheet, FolderOpen, ImageIcon, Link2, Loader2, Plus, ShoppingBag, UploadCloud } from 'lucide-react'
+import { AmazonProductImport } from '@/components/AmazonProductImport'
 import { ProductLinkImport } from '@/components/ProductLinkImport'
 
 import { Button } from '@/components/ui/button'
@@ -10,6 +11,10 @@ import { api, type ProductImportPreview } from '@/lib/api'
 import { cn } from '@/lib/utils'
 
 const IMAGE_ACCEPT = 'image/*,.jpg,.jpeg,.png,.webp'
+const IMPORT_FIELD_LABELS: Record<string, string> = {
+  category: '品类', style: '风格', color: '颜色', material: '面料', season: '季节',
+  description: '描述', sales_count: '销量', price: '价格',
+}
 
 function fileKey(file: File) {
   return JSON.stringify([file.webkitRelativePath || file.name, file.size, file.lastModified])
@@ -33,10 +38,12 @@ function LocalThumbnail({ file }: { file: File }) {
   return <img ref={attachImage} alt="" loading="lazy" className="h-9 w-9 shrink-0 rounded object-cover" />
 }
 
-export function ProductImportDialog({ open, onOpenChange, onImported }: {
+export function ProductImportDialog({ open, onOpenChange, onImported, onCompleted, onCloseAutoFocus }: {
   open: boolean
   onOpenChange: (open: boolean) => void
-  onImported: () => void
+  onImported: (batchId?: string) => void
+  onCompleted: () => void
+  onCloseAutoFocus: (event: Event) => void
 }) {
   const catalogInput = useRef<HTMLInputElement>(null)
   const imagesInput = useRef<HTMLInputElement>(null)
@@ -44,14 +51,16 @@ export function ProductImportDialog({ open, onOpenChange, onImported }: {
   const manualInput = useRef<HTMLInputElement>(null)
   const previewRequest = useRef<AbortController | null>(null)
   const pendingManualSku = useRef<string | null>(null)
+  const acceptedInSession = useRef(false)
 
-  const [mode, setMode] = useState<'table' | 'link'>('link')
+  const [mode, setMode] = useState<'table' | 'link' | 'amazon'>('link')
   const [catalog, setCatalog] = useState<File | null>(null)
   const [preview, setPreview] = useState<ProductImportPreview | null>(null)
   const [images, setImages] = useState<File[]>([])
   const [overrides, setOverrides] = useState<Map<string, File>>(() => new Map())
   const [editingSku, setEditingSku] = useState<string | null>(null)
   const [issuesOnly, setIssuesOnly] = useState(false)
+  const [onlyValid, setOnlyValid] = useState(false)
   const [dragging, setDragging] = useState<'catalog' | 'images' | null>(null)
   const [reading, setReading] = useState(false)
   const [importing, setImporting] = useState(false)
@@ -84,9 +93,31 @@ export function ProductImportDialog({ open, onOpenChange, onImported }: {
   }, [images, overrides, preview])
 
   const issues = rows.filter((row) => !row.ready)
+  const issuesTable = [
+    ...(preview?.issues ?? []),
+    ...issues.map((row) => ({ row_number: row.row_number, product_id: row.product_id, reason: row.status })),
+  ].sort((first, second) => first.row_number - second.row_number)
   const matched = rows.length - issues.length
-  const unusedImages = images.length - new Set(rows.flatMap((row) => row.file ? [row.file] : [])).size
-  const canImport = Boolean(catalog && rows.length && !issues.length && !reading && !importing)
+  const mappedFiles = new Set(rows.flatMap((row) => row.file ? [row.file] : []))
+  const unusedImages = images.length - mappedFiles.size
+  const uploadSize = [...mappedFiles].reduce((total, file) => total + file.size, 0)
+  const overLimit = Boolean(preview && uploadSize > preview.upload_limit)
+  const canImport = Boolean(catalog && matched && (!issuesTable.length || onlyValid) && !overLimit && !reading && !importing)
+
+  function downloadIssues() {
+    const escape = (value: string) => {
+      const safe = /^[\s]*[=+@-]|^[\t\r\n]/.test(value) ? "'" + value : value
+      return '"' + safe.replaceAll('"', '""') + '"'
+    }
+    const lines = ['行号,SKU,问题', ...issuesTable.map(({ row_number, product_id, reason }) =>
+      [String(row_number), product_id, reason].map(escape).join(','))]
+    const url = URL.createObjectURL(new Blob(['\uFEFF', lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = '商品导入问题清单.csv'
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
 
   async function readCatalog(file?: File) {
     if (!file) return
@@ -98,6 +129,7 @@ export function ProductImportDialog({ open, onOpenChange, onImported }: {
     setEditingSku(null)
     setOverrides(new Map())
     setIssuesOnly(false)
+    setOnlyValid(false)
     if (!/\.(csv|xlsx)$/i.test(file.name)) {
       setCatalogError(/\.xls$/i.test(file.name) ? '旧版 .xls 请另存为 .xlsx 或 CSV 后再导入。' : '请选择 .xlsx 或 .csv 表格。')
       setReading(false)
@@ -163,7 +195,6 @@ export function ProductImportDialog({ open, onOpenChange, onImported }: {
       onDragLeave: (event: DragEvent) => {
         if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(null)
       },
-      onDrop: (event: DragEvent) => dropFiles(event, zone),
       className: cn('min-w-0 rounded-lg border border-dashed bg-card/50 p-4', dragging === zone && 'border-primary bg-primary/10'),
     }
   }
@@ -186,17 +217,26 @@ export function ProductImportDialog({ open, onOpenChange, onImported }: {
     setImporting(true)
     setImportError('')
     try {
-      const result = await api.ingestProducts(catalog, uploads, Object.fromEntries(assignments))
-      setAccepted(result.accepted)
-      setCatalog(null)
-      setPreview(null)
-      setImages([])
-      setOverrides(new Map())
+      const result = await api.ingestProducts(catalog, uploads, Object.fromEntries(assignments), {
+        onlyValid, includedSkus: rows.filter((row) => row.ready).map((row) => row.product_id),
+      })
+      if (!onlyValid) {
+        setCatalog(null)
+        setPreview(null)
+        setImages([])
+        setOverrides(new Map())
+      } else {
+        setPreview((current) => current && {
+          ...current,
+          rows: current.rows.filter((row) => issues.some((issue) => issue.product_id === row.product_id)),
+          total: current.issues.length + issues.length,
+        })
+      }
       setEditingSku(null)
       setIssuesOnly(false)
       setImageNotice('')
       setCatalogError('')
-      onImported()
+      acceptImport(result.accepted, result.batch_id)
     } catch (error) {
       setImportError(error instanceof Error ? error.message : '导入失败，请重新提交。')
     } finally {
@@ -204,27 +244,41 @@ export function ProductImportDialog({ open, onOpenChange, onImported }: {
     }
   }
 
+  function acceptImport(count: number, batchId?: string) {
+    acceptedInSession.current = true
+    setAccepted(count)
+    onImported(batchId)
+  }
+
   function changeOpen(next: boolean) {
     if (importing) return
+    const completed = !next && acceptedInSession.current
     if (!next) {
+      acceptedInSession.current = false
       setAccepted(null)
       setDragging(null)
     }
     onOpenChange(next)
+    if (completed) onCompleted()
   }
 
   return (
     <Dialog open={open} onOpenChange={changeOpen}>
-      <DialogContent className="flex max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-3xl flex-col gap-0 overflow-hidden rounded-lg p-0 transition-none">
+      <DialogContent onCloseAutoFocus={onCloseAutoFocus} className="flex max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-3xl flex-col gap-0 overflow-hidden rounded-lg p-0 transition-none">
         <DialogHeader className="shrink-0 border-b px-5 py-4 pr-12 text-left sm:px-6">
           <DialogTitle>导入企业商品</DialogTitle>
           <DialogDescription>
-            {mode === 'link' ? '粘贴拼多多、抖音商城或 17 网链接，读取商品主图和可获取的轮播图。' : '上传商品表格，核对每个 SKU 的图片后提交。'}
+            {mode === 'link' ? '粘贴拼多多、抖音商城或 17 网链接，读取商品主图和可获取的轮播图。'
+              : mode === 'amazon' ? '粘贴亚马逊美国站榜单或单品链接，按需选择参考商品和图片。'
+              : '上传商品表格，核对每个 SKU 的图片后提交。'}
           </DialogDescription>
           {accepted === null && (
             <div className="flex flex-wrap gap-2 pt-2" aria-label="导入方式" role="group">
               <Button size="sm" variant={mode === 'link' ? 'secondary' : 'ghost'} aria-pressed={mode === 'link'} disabled={importing} onClick={() => setMode('link')}>
                 <Link2 className="mr-1.5 h-4 w-4" />链接导入
+              </Button>
+              <Button size="sm" variant={mode === 'amazon' ? 'secondary' : 'ghost'} aria-pressed={mode === 'amazon'} disabled={importing} onClick={() => setMode('amazon')}>
+                <ShoppingBag className="mr-1.5 h-4 w-4" />亚马逊导入
               </Button>
               <Button size="sm" variant={mode === 'table' ? 'secondary' : 'ghost'} aria-pressed={mode === 'table'} disabled={importing} onClick={() => setMode('table')}>
                 <FileSpreadsheet className="mr-1.5 h-4 w-4" />表格导入
@@ -237,17 +291,16 @@ export function ProductImportDialog({ open, onOpenChange, onImported }: {
           <div className="px-6 py-10 text-center" role="status">
             <CheckCircle2 className="mx-auto h-9 w-9 text-emerald-500" />
             <p className="mt-3 text-lg font-semibold">已接收 {accepted} 个商品</p>
-            <p className="mt-1 text-sm text-muted-foreground">后台正在保存图片并建立索引，进度可在商品库查看。</p>
+            <p className="mt-1 text-sm text-muted-foreground">完成后将刷新商品库；后台处理进度可在导入记录查看。</p>
           </div>
         ) : mode === 'link' ? (
-          <ProductLinkImport importing={importing} onImportingChange={setImporting} onAccepted={(count) => {
-            setAccepted(count)
-            onImported()
-          }} />
+          <ProductLinkImport importing={importing} onImportingChange={setImporting} onAccepted={acceptImport} />
+        ) : mode === 'amazon' ? (
+          <AmazonProductImport importing={importing} onImportingChange={setImporting} onAccepted={acceptImport} />
         ) : (
           <div className="min-h-0 space-y-4 overflow-y-auto px-5 py-4 sm:px-6">
             <div className="grid gap-3 sm:grid-cols-2">
-              <div {...dropZone('catalog')}>
+              <div {...dropZone('catalog')} onDrop={(event) => dropFiles(event, 'catalog')}>
                 <div className="flex items-center gap-2 text-sm font-medium">
                   <FileSpreadsheet className="h-4 w-4 text-primary" />商品表格
                 </div>
@@ -273,7 +326,7 @@ export function ProductImportDialog({ open, onOpenChange, onImported }: {
                 {catalogError && <p className="mt-2 text-xs text-destructive" role="alert">{catalogError}</p>}
               </div>
 
-              <div {...dropZone('images')}>
+              <div {...dropZone('images')} onDrop={(event) => dropFiles(event, 'images')}>
                 <div className="flex items-center gap-2 text-sm font-medium"><ImageIcon className="h-4 w-4 text-primary" />商品图片</div>
                 <p className="mt-1 text-xs text-muted-foreground">可拖入多张图片。表格没填文件名时，用 SKU 同名图片匹配。</p>
                 <input ref={imagesInput} type="file" multiple accept={IMAGE_ACCEPT} className="hidden" aria-label="商品图片文件" onChange={(event) => {
@@ -302,7 +355,7 @@ export function ProductImportDialog({ open, onOpenChange, onImported }: {
               <section aria-label="图片匹配预览" className="overflow-hidden rounded-lg border">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/30 px-3 py-2">
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs sm:text-sm" aria-live="polite">
-                    <span className="font-medium">{rows.length} 个商品</span>
+                    <span className="font-medium">核对 {preview?.total} 行</span>
                     <span className="text-emerald-500">已就绪 {matched}</span>
                     <span className={issues.length ? 'text-amber-500' : 'text-muted-foreground'}>待补图 {issues.length}</span>
                   </div>
@@ -326,7 +379,8 @@ export function ProductImportDialog({ open, onOpenChange, onImported }: {
                       <div className="flex items-center gap-2 sm:gap-3">
                         {row.file ? <LocalThumbnail file={row.file} /> : <span className="grid h-9 w-9 shrink-0 place-items-center rounded bg-muted text-muted-foreground"><ImageIcon className="h-4 w-4" /></span>}
                         <div className="min-w-0 flex-1">
-                          <p title={row.product_id} className="truncate font-mono text-xs font-medium">{row.product_id}</p>
+                          <p title={row.product_id} className="truncate font-mono text-xs font-medium">第 {row.row_number} 行 · {row.product_id}</p>
+                          {row.existing && <p className="text-xs text-amber-500">更新已有 SKU 的商品字段、封面与相册</p>}
                           <p title={row.file?.name || row.image_ref} className="truncate text-xs text-muted-foreground">{row.file?.name || row.image_ref || `查找 ${row.product_id} 同名图片`}</p>
                         </div>
                         <span className={cn('flex max-w-24 items-center gap-1 text-xs sm:max-w-none', row.ready ? 'text-emerald-500' : 'text-amber-500')}>
@@ -336,6 +390,25 @@ export function ProductImportDialog({ open, onOpenChange, onImported }: {
                           {row.ready ? '换图' : '补图'}
                         </Button>
                       </div>
+                      {row.overwrite && (
+                        <details className="mt-2 pl-11 text-xs sm:pl-12">
+                          <summary className="cursor-pointer font-medium">核对覆盖内容</summary>
+                          <p className="mt-1 text-muted-foreground">
+                            原记录{row.overwrite.existing_cover ? '有封面' : '无封面'}，另有 {row.overwrite.existing_gallery_count} 张相册图。
+                            {row.ready ? '本次替换为预览中的 1 张封面，移除旧相册图。' : '匹配新封面后可提交此行。'}
+                          </p>
+                          {row.overwrite.fields.length ? (
+                            <ul className="mt-1 space-y-1 break-words">
+                              {row.overwrite.fields.map(({ field, previous, replacement }) => (
+                                <li key={field}>
+                                  <span className="font-medium">{IMPORT_FIELD_LABELS[field] ?? field}</span>
+                                  {' · 原值 '}{previous || '空'}{' → 新值 '}{replacement || '空'}
+                                </li>
+                              ))}
+                            </ul>
+                          ) : <p className="mt-1 text-muted-foreground">商品字段与原记录一致。</p>}
+                        </details>
+                      )}
                       {editingSku === row.product_id && (
                         <div className="mt-2 flex flex-wrap items-center gap-2 pl-11 sm:pl-12">
                           {images.length > 0 && (
@@ -360,7 +433,21 @@ export function ProductImportDialog({ open, onOpenChange, onImported }: {
               </section>
             )}
 
-            {!!preview?.skipped && <p className="text-xs text-amber-500" role="status">有 {preview.skipped} 行 SKU 为空或重复，提交时会跳过。重复 SKU 保留第一行。</p>}
+            {preview && <p className={cn('text-xs', overLimit ? 'text-destructive' : 'text-muted-foreground')} role="status">
+              本批待上传图片 {(uploadSize / 1048576).toFixed(1)} / {preview.upload_limit / 1048576} MB
+              {overLimit && '。请拆分表格和匹配的图片后分批提交。'}
+            </p>}
+            {issuesTable.length > 0 && <details className="rounded-md border p-3">
+              <summary className="cursor-pointer text-sm">查看 {issuesTable.length} 行导入问题</summary>
+              <ul className="my-2 max-h-36 overflow-auto text-xs">
+                {issuesTable.map((issue) => <li key={issue.row_number}>第 {issue.row_number} 行 {issue.product_id} · {issue.reason}</li>)}
+              </ul>
+              <Button size="sm" variant="outline" type="button" onClick={downloadIssues}>下载问题表</Button>
+            </details>}
+            {issuesTable.length > 0 && <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={onlyValid} disabled={importing} onChange={(event) => setOnlyValid(event.currentTarget.checked)} />
+              只提交当前 {matched} 个有效商品
+            </label>}
             {importError && <p className="flex items-start gap-2 text-sm text-destructive" role="alert"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />{importError}</p>}
           </div>
         )}
@@ -372,7 +459,7 @@ export function ProductImportDialog({ open, onOpenChange, onImported }: {
               <Button onClick={() => setAccepted(null)}>继续导入</Button>
             </div>
           )
-            : mode === 'link' ? <Button className="ml-auto" variant="outline" disabled={importing} onClick={() => changeOpen(false)}>关闭</Button> : (
+            : mode !== 'table' ? <Button className="ml-auto" variant="outline" disabled={importing} onClick={() => changeOpen(false)}>关闭</Button> : (
             <>
               <p className="text-xs text-muted-foreground" aria-live="polite">
                 {importing ? '正在提交表格和已匹配的图片…' : issues.length ? `还有 ${issues.length} 个商品需要补图。` : rows.length ? `可以导入 ${matched} 个商品。` : '请选择商品表格开始。'}
@@ -381,7 +468,7 @@ export function ProductImportDialog({ open, onOpenChange, onImported }: {
                 <Button variant="outline" disabled={importing} onClick={() => changeOpen(false)}>关闭</Button>
                 <Button disabled={!canImport} onClick={() => void submit()}>
                   {importing ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <UploadCloud className="mr-2 h-4 w-4" />}
-                  {importing ? '提交中' : rows.length && !issues.length ? `导入 ${matched} 个商品` : '确认导入'}
+                  {importing ? '提交中' : canImport ? `导入 ${matched} 个商品` : '确认导入'}
                 </Button>
               </div>
             </>

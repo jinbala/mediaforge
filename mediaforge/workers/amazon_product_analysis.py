@@ -517,6 +517,66 @@ _REVIEW_PATTERNS = {
     "价格和价值": r"price|value|价格|性价比|划算",
 }
 
+# 同一主题可以有多种成因。报告只给对应的核对方法，根因由原评与实测确认。
+_REVIEW_ROOT_CAUSE_CHECKS = {
+    "尺寸与合身": "按评论标注的变体核对实物尺寸、量法和尺码表。",
+    "材质与触感": "对照同变体实物的成分、厚度和触感，核对商品说明是否一致。",
+    "耐用和做工": "复核同批次实物的缺陷位置，并按原评描述复现使用条件。",
+    "功能与使用": "按原评描述复现步骤，核对适用条件、使用说明及功能表现。",
+    "包装和配送": "分别核对包装完整性、内件保护与履约记录。",
+    "价格和价值": "核对评论对应的购买价格、件数和实际交付内容。",
+}
+
+_REVIEW_SCENES = {
+    "通勤或工作": (
+        r"\b(?:wear|wore|bought|use|used)\b[^.!?\n]{0,28}\b(?:to|for|at) work\b"
+        r"|上班穿|通勤穿|办公时用"
+    ),
+    "旅行": (
+        r"\b(?:bought|packed|wore|used)\b[^.!?\n]{0,28}\b(?:trip|travel|vacation)\b"
+        r"|旅行时穿|旅游时用|出差时穿"
+    ),
+    "运动": (
+        r"\b(?:wear|wore|bought|use|used)\b[^.!?\n]{0,28}"
+        r"\b(?:for (?:yoga|running|workouts?)|to the gym)\b|跑步时穿|健身时穿|练瑜伽时穿"
+    ),
+    "居家": (
+        r"\b(?:wear|wore|use|used)\b[^.!?\n]{0,24}\b(?:at home|around the house)\b"
+        r"|在家穿|居家穿|在家用"
+    ),
+    "送礼": (
+        r"\b(?:bought|ordered|purchased|gave)\b[^.!?\n]{0,24}\bas a gift\b"
+        r"|买来送|买来当礼物|作为礼物送"
+    ),
+}
+
+
+def _shared_review_rows(depth: ProductDepth, samples: list[ProductReviewSample]):
+    page = depth.overview
+    if page is None:
+        return []
+    # 只用平台评论 ID 核对同变体家族的两个 ASIN。评论文本哈希和变体标签都不能证明共享。
+    target_ids = {
+        row.id
+        for row in samples
+        if row.source == "amazon" and re.fullmatch(r"R[A-Z0-9]{7,}", row.id)
+    }
+    rows = []
+    variants = [depth.review_variant] if depth.review_variant is not None else []
+    for other in (*variants, *depth.competitors):
+        asin = other.product.asin
+        if asin == page.product.asin or not (
+            asin in page.variant_asins
+            or (page.parent_asin and page.parent_asin == other.parent_asin)
+        ):
+            continue
+        for row in other.reviews:
+            if row.source == "amazon" and row.id in target_ids:
+                rows.append((
+                    page.product.asin, page.product.url, asin, other.product.url, row.id, row.url,
+                ))
+    return list(dict.fromkeys(rows))
+
 
 def _review_bucket(stars: int | None) -> str:
     return (
@@ -528,7 +588,10 @@ def _review_bucket(stars: int | None) -> str:
 
 def _reviews(depth: ProductDepth) -> ProductSection:
     page = depth.overview
-    samples: list[ProductReviewSample] = list(page.reviews) if page else []
+    samples: list[ProductReviewSample] = [
+        *(page.reviews if page else []),
+        *depth.authorized_reviews,
+    ]
     for review_page in depth.review_pages:
         samples.extend(review_page.rows)
     # De-duplicate overlapping review pages without erasing distinct text with missing IDs.
@@ -536,19 +599,41 @@ def _reviews(depth: ProductDepth) -> ProductSection:
     for sample in samples:
         if not sample.text.strip():
             continue
-        key = (sample.source, sample.id or sample.url, sample.text)
+        key = (sample.source, sample.id or sample.url or sample.text)
+        if sample.source_detail:
+            key = (
+                sample.source, sample.source_detail, sample.text,
+                sample.stars, sample.date, sample.variant, sample.verified,
+            )
         if key not in seen:
             seen.add(key)
             unique.append(sample)
     themes = defaultdict(lambda: Counter())
     quotes = defaultdict(list)
+    negative_quotes = defaultdict(list)
     source_counts, star_counts = Counter(), Counter()
+    variant_counts = defaultdict(Counter)
+    scene_counts = Counter()
+    scene_quotes = defaultdict(list)
     all_rows = []
     for sample in unique:
         stars = sample.stars
         bucket = _review_bucket(stars)
         source_counts[sample.source] += 1
-        star_counts[bucket] += 1
+        star_counts[stars] += 1
+        variant = sample.variant.strip() if sample.variant else None
+        variant_counts[variant or "未标明变体"][sample.verified] += 1
+        for scene, pattern in _REVIEW_SCENES.items():
+            match = re.search(pattern, sample.text, re.I)
+            if not match:
+                continue
+            # 截取命中短语附近的原文，避免结论与展示的引文脱节。
+            scene_counts[scene] += 1
+            if len(scene_quotes[scene]) < 2:
+                excerpt = sample.text[max(0, match.start() - 20): match.end() + 25].strip()
+                default_source = "Amazon" if sample.source == "amazon" else "手动提供"
+                source = sample.source_detail or default_source
+                scene_quotes[scene].append(f"{sample.id}｜{source}｜{excerpt}")
         matched = [
             name
             for name, pattern in _REVIEW_PATTERNS.items()
@@ -558,9 +643,12 @@ def _reviews(depth: ProductDepth) -> ProductSection:
             themes[theme][bucket] += 1
             if len(quotes[theme]) < 3:
                 quotes[theme].append((sample.source, stars, sample.text[:180], sample.url))
+            if stars in (1, 2) and len(negative_quotes[theme]) < 2:
+                negative_quotes[theme].append(f"{sample.id}｜{sample.text[:120]}")
         all_rows.append(
             (
                 sample.source,
+                sample.source_detail,
                 sample.id,
                 stars,
                 sample.date,
@@ -576,7 +664,7 @@ def _reviews(depth: ProductDepth) -> ProductSection:
         themes.items(), key=lambda pair: (-pair[1]["负向 1–2 星"], -pair[1]["正向 4–5 星"], pair[0])
     ):
         evidence = _joined(
-            f"{src}｜{stars if stars is not None else '未标星'}星｜{text}"
+            f"{src}｜{f'{stars} 星' if stars is not None else '未标星'}｜{text}"
             for src, stars, text, _url in quotes[name]
         )
         theme_rows.append(
@@ -591,40 +679,51 @@ def _reviews(depth: ProductDepth) -> ProductSection:
         )
     trends = []
     dated = sorted(
-        ((sample.date, sample) for sample in unique if sample.date is not None),
+        (
+            (sample.date, sample) for sample in unique
+            if sample.date and re.fullmatch(r"\d{4}-\d{2}-\d{2}", sample.date)
+        ),
         key=lambda item: item[0],
     )
-    if dated:
-        split = max(1, len(dated) // 2)
+    dates = sorted({day for day, _ in dated})
+    if len(dates) > 1:
+        boundary = dates[len(dates) // 2]
+        first = [(day, sample) for day, sample in dated if day < boundary]
+        second = [(day, sample) for day, sample in dated if day >= boundary]
         for theme in sorted(themes):
-
-            def mentions(part):
-                return sum(bool(re.search(_REVIEW_PATTERNS[theme], s.text, re.I)) for _, s in part)
-
             if theme not in _REVIEW_PATTERNS:
                 continue
-            first, second = dated[:split], dated[split:]
+            pattern = re.compile(_REVIEW_PATTERNS[theme], re.I)
             trends.append(
                 (
                     theme,
-                    first[0][0] if first else None,
-                    first[-1][0] if first else None,
-                    mentions(first),
-                    second[0][0] if second else None,
-                    second[-1][0] if second else None,
-                    mentions(second),
+                    first[0][0], first[-1][0], len(first),
+                    sum(bool(pattern.search(sample.text)) for _, sample in first),
+                    second[0][0], second[-1][0], len(second),
+                    sum(bool(pattern.search(sample.text)) for _, sample in second),
                     "仅为此样本分段变化；非总体趋势",
                 )
             )
-    has_review_page_samples = any(
-        sample.text.strip() for p in depth.review_pages for sample in p.rows
-    )
+    # 用户补录是分析证据，但不能提高公开评论采样的覆盖率。
+    coverage = []
+    pages = {item.bucket: item for item in depth.review_pages}
+    groups = (("one", 1), ("two", 2), ("three", 3), ("four", 4), ("five", 5), ("recent", None))
+    for bucket, stars in groups:
+        group = pages.get(bucket)
+        count = len({
+            sample.id or sample.url or sample.text for sample in (group.rows if group else [])
+            if sample.source == "amazon" and sample.text.strip()
+            and (stars is None or sample.stars == stars)
+        })
+        label = "近期" if stars is None else f"{stars} 星"
+        coverage.append((label, count, 10, "已达目标" if count >= 10 else "不足或未知"))
+    has_full_coverage = all(count >= target for _, count, target, _ in coverage)
     status = (
         "unknown"
         if not unique
         else (
             "complete"
-            if has_review_page_samples and not any(p.limited for p in depth.review_pages)
+            if has_full_coverage
             else "partial"
         )
     )
@@ -638,6 +737,9 @@ def _reviews(depth: ProductDepth) -> ProductSection:
         )
         for item in depth.review_pages
     )
+    if depth.review_variant:
+        sources.append(_page_source(depth.review_variant, "同家族评论核验商品页"))
+    shared_rows = _shared_review_rows(depth, unique)
     return _section(
         24,
         "评论声音、主题与改进机会",
@@ -648,17 +750,23 @@ def _reviews(depth: ProductDepth) -> ProductSection:
                 _joined(f"{source} {count}" for source, count in sorted(source_counts.items()))
                 or "无"
             ),
-            "倾向以评论星级作粗略代理；同一评论可命中多个主题。人工录入和 Amazon 页面样本分列。",
+            "星级用于粗略判断倾向。人工填写的购买验证状态按用户提供的资料记录。",
             "分段变化只对已采样本作描述，不推断总体、因果或销量变化。"
             "原始短引文保留来源，发布前复核授权与隐私。",
             "根因只列可验证假设：对照原文、变体、样品与规格验证后再改。",
+            "购买与使用场景仅统计原文明确提及的用途，覆盖该批文字样本。",
+            "共享评论池：" + (
+                "表中记录同家族多个 ASIN 可见的同一平台评论。"
+                if shared_rows else "未知，缺少可核对的跨 ASIN 重复评论 ID。"
+            ),
         ],
         [
             _table(
                 "样本星级与来源",
                 "分组｜条数",
                 [
-                    *sorted(star_counts.items()),
+                    *((f"{stars} 星", star_counts[stars]) for stars in range(1, 6)),
+                    ("未标星", star_counts[None]),
                     *((f"来源 {k}", v) for k, v in sorted(source_counts.items())),
                 ],
             ),
@@ -669,27 +777,55 @@ def _reviews(depth: ProductDepth) -> ProductSection:
             ),
             _table(
                 "来源可追溯评论样本",
-                "来源｜ID｜星级｜日期｜变体｜已验证｜有用数｜原文｜链接",
+                "来源｜授权来源说明｜ID｜星级｜日期｜变体｜已验证｜有用数｜原文｜链接",
                 all_rows,
             ),
             _table(
                 "评论时间分段",
-                "主题｜早段起｜早段止｜早段提及｜晚段起｜晚段止｜晚段提及｜解释",
+                "主题｜早段起｜早段止｜早段样本｜早段提及｜晚段起｜晚段止｜晚段样本｜晚段提及｜解释",
                 trends,
             ),
             _table(
                 "根因验证与改进草案",
-                "主题｜样本信号｜待验证根因｜下一步验证｜可调整项",
+                "复核顺序｜主题｜1–2 星提及｜差评原文｜待验证根因｜下一步验证",
                 (
                     (
+                        index,
                         name,
-                        _joined(f"{src}：{text}" for src, _stars, text, _url in quotes[name]),
-                        "未知；不可由关键词命中直接归因",
-                        "抽样复核原评、变体及实物规格",
-                        "以验证结果更新产品规格、说明或包装；不复制竞品表达",
+                        count,
+                        _joined(negative_quotes[name]),
+                        "未知，需复核",
+                        _REVIEW_ROOT_CAUSE_CHECKS[name],
                     )
-                    for name in sorted(themes)
+                    for index, (name, count) in enumerate(
+                        ((row[0], row[1]) for row in theme_rows
+                         if row[0] in _REVIEW_ROOT_CAUSE_CHECKS and row[1]), start=1,
+                    )
                 ),
+            ),
+            _table(
+                "公开评论覆盖",
+                "分组｜公开去重条数｜采样目标｜状态",
+                coverage,
+            ),
+            _table(
+                "购买与使用场景",
+                "场景｜提及条数｜评论 ID、来源与原文摘录",
+                (
+                    (scene, count, _joined(scene_quotes[scene]))
+                    for scene, count in scene_counts.most_common()
+                ),
+            ),
+            _table(
+                "变体与购买验证覆盖",
+                "变体｜样本数｜已验证｜未标记验证｜状态未知",
+                ((variant, counts.total(), counts[True], counts[False], counts[None])
+                 for variant, counts in sorted(variant_counts.items())),
+            ),
+            _table(
+                "共享评论池证据",
+                "目标 ASIN｜目标商品页｜同家族 ASIN｜同家族商品页｜评论 ID｜评论链接",
+                shared_rows,
             ),
         ],
         sources,
@@ -833,51 +969,54 @@ def _listing(depth: ProductDepth, coverage: list[_KeywordCoverage]) -> ProductSe
     )
 
 
-def _media(depth: ProductDepth, shots: list[ProductShot]) -> ProductSection:
+def analyze_product_media(depth: ProductDepth, shots: list[ProductShot]) -> ProductSection:
     page = depth.overview
     rows = []
+    reviews = {}
     if page:
-        for media in page.images:
-            # Alt/label can establish visible text only.
-            # URL or dimensions do not prove image content.
-            rows.append(
-                (
+        reviews = {
+            (item.kind, item.position, item.media_url): item for item in depth.media_reviews
+            if item.collected_at == page.collected_at and item.asin == page.product.asin
+        }
+        for kind, media_items in (("image", page.images), ("video", page.videos)):
+            for position, media in enumerate(media_items, start=1):
+                review = reviews.get((kind, position, media.url))
+                rows.append((
+                    page.product.asin,
+                    f"{'图片' if kind == 'image' else '视频'} {position}",
                     media.url,
                     media.label,
                     media.width,
                     media.height,
-                    "可判：链接、尺寸" + ("、标签文字" if media.label else "") + "; 内容构图未知",
-                    None,
+                    page.collected_at.isoformat(),
+                    {"reviewed": "人工已审阅", "unreadable": "人工确认无法查看"}[review.status]
+                    if review else "内容未知",
+                    review.notes if review else None,
+                    review.score if review else None,
+                    review.reviewed_at.isoformat() if review else None,
                     media.poster,
-                )
-            )
-    if page and page.videos:
-        for media in page.videos:
-            rows.append(
-                (
-                    media.url,
-                    media.label,
-                    media.width,
-                    media.height,
-                    "可判：视频链接、尺寸"
-                    + ("、标签文字" if media.label else "")
-                    + "; 视频画面未知",
-                    None,
-                    media.poster,
-                )
-            )
+                    review.observed_width if review else None,
+                    review.observed_height if review else None,
+                ))
     status = "unknown" if not page or not rows else "partial"
     return _section(
         27,
         "现有媒体逐项审阅",
         status,
         [
-            "未提供媒体内容本身；只记录采集到的标签、URL 和尺寸，"
-            "不能评价画面清晰度、构图、真实性或合规性。",
-            "未展示的媒体内容评分保持 null，不以空值当零分。",
+            f"当前快照共 {len(rows)} 项媒体，人工填写评分 "
+            f"{sum(review.score is not None for review in reviews.values())} 项。",
+            "人工质量评分基于实际可见的清晰度、构图和商品展示。未审阅或无法查看的评分为空。",
+            "网页报出的宽高与审阅时浏览器实际加载的尺寸分别保存。",
+            "评分仅覆盖该快照列出的媒体，完整图库或视频仍可能未知。",
         ],
         [
-            _table("图片/视频证据逐项", "链接｜标签/Alt｜宽｜高｜可判项目｜内容评分｜封面", rows),
+            _table(
+                "图片/视频证据逐项",
+                "ASIN｜图位｜链接｜标签/Alt｜页面报宽｜页面报高｜采集时间｜内容状态｜"
+                "人工观察｜人工质量分｜审阅时间｜视频封面｜实测宽｜实测高",
+                rows,
+            ),
             _table(
                 "图片与视频创作策略",
                 "编号｜类型｜标题｜拍摄简报｜证据来源",
@@ -901,7 +1040,7 @@ def _shots(depth: ProductDepth, review: ProductSection) -> list[ProductShot]:
     if page and page.specs:
         evidence.append("目标页有结构化规格字段（REQ-021），具体值待实测核验")
     if page and page.images:
-        evidence.append(f"页面已采 {len(page.images)} 个图链；未能检视内容（REQ-027）")
+        evidence.append(f"页面已采 {len(page.images)} 个图链；查看媒体审阅记录（REQ-027）")
     if not evidence:
         evidence.append("无可用于产品特定改进的采集证据；以下为通用验证镜头")
     basics = [
@@ -1121,7 +1260,14 @@ def _decision(
     ]
     competition_score = (2 if len(comparables) >= 3 else 1) if comparables else None
     review_count = len(review.tables[2].rows)
-    review_score = (2 if review.status == "complete" else 1) if review_count else None
+    # 小规模验证沿用评论页的最低证据门槛，完整的公开覆盖由 REQ-024 单独判断。
+    has_public_review_page = any(
+        not group.limited and any(
+            sample.source == "amazon" and sample.text.strip() for sample in group.rows
+        )
+        for group in depth.review_pages
+    )
+    review_score = (2 if has_public_review_page else 1) if review_count else None
     profit = finance.unit_profit
     finance_score = None
     if profit is not None:
@@ -1173,7 +1319,7 @@ def _decision(
             "评论样本",
             review_score,
             "1=有样本但无非空评论页或采集受限；2=有非空评论页且未标受限",
-            f"REQ-024 去重文字样本 {review_count} 条；采集状态：{review.status}"
+            f"REQ-024 去重文字样本 {review_count} 条；公开覆盖状态：{review.status}"
             if review_count
             else "没有可用的文字评论样本",
         ),
@@ -1266,7 +1412,8 @@ def _decision(
 def analyze_product(depth: ProductDepth, costs: ProductCosts | None = None) -> ProductAnalysis:
     """Assemble a deterministic, source-aware report from captured product evidence."""
     page = depth.overview
-    finance = analyze_product_finance(page, costs)
+    effective_costs = depth.finance_costs if depth.finance_costs is not None else costs
+    finance = analyze_product_finance(page, effective_costs)
     keywords, coverage = _keywords(depth)
     review = _reviews(depth)
     shots = _shots(depth, review)
@@ -1290,7 +1437,7 @@ def analyze_product(depth: ProductDepth, costs: ProductCosts | None = None) -> P
             [_page_source(page, "财务售价来源")] if page else [],
         ),
         _listing(depth, coverage),
-        _media(depth, shots),
+        analyze_product_media(depth, shots),
         _section(
             28,
             "可编辑 Listing 模板",

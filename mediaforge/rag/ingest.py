@@ -99,6 +99,7 @@ async def embed_and_upsert(
     visibility: str | None = None,
     source_type: str | None = None,
     require_image: bool = False,
+    prepared_images: dict[str, tuple[str, str, list[str]]] | None = None,
 ) -> int:
     """Embed rows (text + optional image) and upsert into the vector store.
 
@@ -119,19 +120,20 @@ async def embed_and_upsert(
 
     all_texts = [_build_search_text(r) for r in rows]
     document_ids = [f"{storage_scope}:{str(row['product_id']).strip()}" for row in rows]
-    await upsert_products(
-        [
-            build_product_record(
-                row,
-                document_id=document_id,
-                tenant_id=tenant_id,
-                visibility=visibility,
-                source_type=source_type,
-                search_text=search_text,
-            )
-            for row, document_id, search_text in zip(rows, document_ids, all_texts)
-        ]
-    )
+    if prepared_images is None:
+        await upsert_products(
+            [
+                build_product_record(
+                    row,
+                    document_id=document_id,
+                    tenant_id=tenant_id,
+                    visibility=visibility,
+                    source_type=source_type,
+                    search_text=search_text,
+                )
+                for row, document_id, search_text in zip(rows, document_ids, all_texts)
+            ]
+        )
 
     items: list[RagItem] = []
     product_records: list[dict] = []
@@ -143,26 +145,31 @@ async def embed_and_upsert(
         batch_document_ids = document_ids[start : start + batch_size]
         logger.info("Embedding batch {}–{} / {}", start + 1, min(start + batch_size, total), total)
 
-        # Text embeddings — failures return None (row will be skipped)
+        # Keep metadata available when no embedding provider is configured.
         async def _safe_text_emb(text: str):
+            if not embed_client.api_key:
+                return None
             try:
                 return await embed_client.embed_text(text)
             except Exception as exc:
-                logger.warning("Text embedding failed: {}", exc)
+                logger.warning("Text embedding failed ({})", type(exc).__name__)
                 return None
 
         text_embs = await asyncio.gather(*[_safe_text_emb(t) for t in texts])
         # Image embeddings — failures return None (image is optional)
         async def _safe_image_emb(url: str):
-            if not url:
+            if not url or not embed_client.api_key:
                 return None
             try:
                 return await embed_client.embed_image(url)
             except Exception as exc:
-                logger.warning("Image embedding failed for {}: {}", url, exc)
+                logger.warning("Image embedding failed ({})", type(exc).__name__)
                 return None
 
         async def _safe_prepare_image(row: dict):
+            if prepared_images is not None and row["product_id"] in prepared_images:
+                source, url, gallery = prepared_images[row["product_id"]]
+                return source, url, gallery, None
             try:
                 product_id = str(row["product_id"]).strip()
                 source, url = await _prepare_image(
@@ -199,16 +206,11 @@ async def embed_and_upsert(
                 logger.warning("{} gallery photos failed to save for {}", failures, product_id)
             return source, url, gallery, f"{failures} 张商品轮播图未保存，请重新导入。" if failures else None
 
-        prepared_images = await asyncio.gather(
-            *[
-                _safe_prepare_image(row)
-                for row in batch
-            ]
-        )
-        image_embs = await asyncio.gather(*[_safe_image_emb(source) for source, *_ in prepared_images])
+        batch_images = await asyncio.gather(*[_safe_prepare_image(row) for row in batch])
+        image_embs = await asyncio.gather(*[_safe_image_emb(source) for source, *_ in batch_images])
 
         for row, document_id, search_text, text_emb, img_emb, prepared in zip(
-            batch, batch_document_ids, texts, text_embs, image_embs, prepared_images
+            batch, batch_document_ids, texts, text_embs, image_embs, batch_images
         ):
             _, img_url, gallery, image_error = prepared
             errors: list[str] = []
@@ -271,7 +273,13 @@ async def embed_and_upsert(
 
     if product_records:
         if items:
-            await vector_store.upsert(items)
+            try:
+                await vector_store.upsert(items)
+            except Exception:
+                if prepared_images is None:
+                    raise
+                for record in product_records:
+                    record.update(index_status="failed", index_error="商品搜索索引写入失败", indexed_at=None)
         await upsert_products(product_records)
     logger.info("RAG ingest complete: {} rows processed", len(rows))
     return len(rows)

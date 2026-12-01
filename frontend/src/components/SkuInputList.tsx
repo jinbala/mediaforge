@@ -146,7 +146,7 @@ export function SkuInputList({
             key={sku.sku_id}
             sku={sku}
             assets={assetsBySku.get(sku.sku_id) ?? []}
-            referenceProduct={sku.ref_sku_id ? referenceProducts[sku.ref_sku_id] : undefined}
+            referenceProduct={referenceProducts[sku.ref_product_id ?? sku.ref_sku_id ?? '']}
             generationContext={contextBySku.get(sku.sku_id)}
           />
         ))}
@@ -174,17 +174,17 @@ function SkuRow({
   const selectedCandidate = generationContext?.reference_candidates.find(
     (candidate) => candidate.product_id === generationContext.selected_reference_id,
   ) ?? generationContext?.reference_candidates[0]
-  const effectiveReference = referenceProduct
+  const effectiveReference = selectedCandidate
     ? {
-        code: referenceProduct.sku_code,
-        imageUrl: referenceProduct.image_url,
-        description: referenceProduct.description || referenceProduct.category,
+        code: String(selectedCandidate.metadata?.sku_code || selectedCandidate.product_id),
+        imageUrl: selectedCandidate.image_url,
+        description: String(selectedCandidate.metadata?.text || selectedCandidate.metadata?.category || ''),
       }
-    : selectedCandidate
+    : referenceProduct
       ? {
-          code: selectedCandidate.product_id,
-          imageUrl: selectedCandidate.image_url,
-          description: String(selectedCandidate.metadata?.text || selectedCandidate.metadata?.category || ''),
+          code: referenceProduct.sku_code,
+          imageUrl: sku.ref_image_url ?? referenceProduct.image_url,
+          description: referenceProduct.description || referenceProduct.category,
         }
       : undefined
 
@@ -329,6 +329,7 @@ function SkuRow({
               </div>
             </DetailRow>
           )}
+          {generationContext?.reference_warning && <p role="status" className="text-sm text-amber-500">{generationContext.reference_warning}</p>}
           {generationContext && (
             <div className="space-y-2 rounded-md border bg-background p-3">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -430,6 +431,12 @@ function SkuRow({
                     </DialogContent>
                   </Dialog>
                 )}
+                {generationContext.image_attempts?.length ? (
+                  <details className="rounded-md border p-3">
+                    <summary className="cursor-pointer text-sm">生成配置快照 ({generationContext.image_attempts.length})</summary>
+                    <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-all text-xs">{JSON.stringify(generationContext.image_attempts, null, 2)}</pre>
+                  </details>
+                ) : <p className="text-xs text-muted-foreground">历史生成配置未知</p>}
                 {generationContext.quality_results.length > 0 && (
                   <Dialog>
                     <DialogTrigger asChild>

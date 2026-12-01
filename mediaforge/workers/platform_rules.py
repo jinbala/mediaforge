@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+import json
 
 
 @dataclass(frozen=True)
@@ -308,3 +310,7 @@ def audit_instruction(platform: str | None, output_type: str) -> str:
         )
     rule = get_platform_rule(platform)
     return rule.detail_audit if output_type == "detail_page" else rule.main_audit
+
+
+def platform_rule_version(platform: str) -> str:
+    return sha256(json.dumps(asdict(get_platform_rule(platform)), sort_keys=True).encode()).hexdigest()

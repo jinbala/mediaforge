@@ -4,7 +4,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import HTTPException
 
+from mediaforge.gateway.routers.agent import AgentConfirmPayload, _prepare_confirmation
+from mediaforge.models.tenant import Tenant, TenantPlan
+from mediaforge.models.user import User
 from mediaforge.orchestrator.agent_prompt import SYSTEM_PROMPT
 from mediaforge.orchestrator.agent_tools import SubmitGenerationJobTool
 from mediaforge.db.tables import ProductTable
@@ -16,6 +20,10 @@ class FakeRedis:
 
     async def setex(self, key: str, ttl: int, value: str) -> None:
         self.values[key] = (ttl, value)
+
+    async def get(self, key: str) -> str | None:
+        entry = self.values.get(key)
+        return entry[1] if entry else None
 
 
 @pytest.mark.asyncio
@@ -78,6 +86,46 @@ async def test_agent_prepares_confirmation_without_creating_job(monkeypatch, db_
     assert saved_sku["product_image_url"].endswith("/SKU001.jpg")
     assert saved_sku["category"] == "trusted-apparel"
     assert json.loads(raw)["agent_release"]["prompt_version"] == "2026-08-07.8"
+
+
+@pytest.mark.asyncio
+async def test_agent_batch_edits_apply_to_all_and_expired_confirmation_can_be_recovered(monkeypatch, db_engine):
+    redis = FakeRedis()
+    monkeypatch.setattr("mediaforge.db.redis_client.get_redis", AsyncMock(return_value=redis))
+    monkeypatch.setattr("mediaforge.db.audit_store.audit", AsyncMock())
+    monkeypatch.setattr("mediaforge.db.engine.get_engine", lambda: db_engine)
+    monkeypatch.setattr("mediaforge.db.product_catalog.get_engine", lambda: db_engine)
+    tenant_id, user_id = uuid.uuid4(), uuid.uuid4()
+    async with db_engine.begin() as connection:
+        await connection.execute(ProductTable.__table__.insert(), [
+            {
+                "document_id": f"private:{code}", "tenant_id": tenant_id, "sku_code": code,
+                "visibility": "private", "source_type": "user_upload", "category": "apparel",
+                "image_url": f"https://example.test/{code}.jpg",
+            }
+            for code in ("SKU-A", "SKU-B", "SKU-C")
+        ])
+    tool = SubmitGenerationJobTool(str(tenant_id), str(user_id), "batch")
+    result = json.loads(await tool._arun(
+        sku_id="SKU-A", additional_sku_ids=["SKU-B", "SKU-C"],
+        target_platforms=["amazon"], output_types=["main_image"],
+    ))
+    assert [item["sku_id"] for item in result["summary"]["skus"]] == ["SKU-A", "SKU-B", "SKU-C"]
+    payload = AgentConfirmPayload(confirmation_id=result["confirmation_id"], target_platforms=["pinduoduo"], image_size="1K")
+    user = User(user_id=user_id, tenant_id=tenant_id, email="batch@example.test")
+    tenant = Tenant(tenant_id=tenant_id, name="Test", api_key_hash="", plan=TenantPlan.pro)
+    _, batch = await _prepare_confirmation(payload, (user, tenant))
+    assert [item.product_image_url.rsplit("/", 1)[-1] for item in batch.skus] == ["SKU-A.jpg", "SKU-B.jpg", "SKU-C.jpg"]
+    assert all(item.target_platforms == ["pinduoduo"] and item.image_size == "1K" for item in batch.skus)
+    key, (ttl, raw) = next(iter(redis.values.items()))
+    redis.values[key] = (ttl, json.dumps({**json.loads(raw), "expires_at": 0}))
+    with pytest.raises(HTTPException) as expired:
+        await _prepare_confirmation(payload, (user, tenant))
+    assert expired.value.status_code == 409
+    assert (await _prepare_confirmation(payload, (user, tenant), require_active=False))[1] == batch
+    with pytest.raises(HTTPException) as forbidden:
+        await _prepare_confirmation(payload, (user.model_copy(update={"user_id": uuid.uuid4()}), tenant), require_active=False)
+    assert forbidden.value.status_code == 404
 
 
 def test_agent_prompt_requires_explicit_confirmation():

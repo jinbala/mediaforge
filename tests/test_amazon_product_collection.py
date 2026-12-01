@@ -195,6 +195,8 @@ async def test_collect_search_rejects_redirect_to_different_query(client):
         ("one", "one_star", 1),
         ("two", "two_star", 2),
         ("three", "three_star", 3),
+        ("four", "four_star", 4),
+        ("five", "five_star", 5),
         ("recent", None, 5),
     ],
 )

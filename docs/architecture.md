@@ -6,20 +6,35 @@
 
 | 功能 | 操作入口与行为 | 代码与验收入口 |
 | --- | --- | --- |
-| 表格导入 | 「爆款商品库 → 导入商品」上传 CSV 或 Excel，匹配商品图片后导入，保存商品信息、图片和检索索引。 | [导入与检索 API](../mediaforge/gateway/routers/rag.py) · [导入测试](../tests/test_product_import.py) |
+| 表格导入 | 「爆款商品库 → 导入商品」上传 CSV 或 Excel，按原表格行号核对图片、重复编码、空编码和既有商品。可下载问题明细并先导入已就绪行。 | [导入与检索 API](../mediaforge/gateway/routers/rag.py) · [导入测试](../tests/test_product_import.py) |
+| 商品表格核对与导入记录 | 「爆款商品库 → 导入商品 → 表格导入」核对行号、图片匹配、既有 SKU 字段及相册的覆盖范围。「导入记录」跟踪批次和 SKU 的存图与索引进度并重试失败行。 | [表格导入](../frontend/src/components/ProductImportDialog.tsx) · [预览接口](../mediaforge/gateway/routers/rag.py) · [历史页面](../frontend/src/components/ProductImportHistory.tsx) · [导入回归](../tests/test_product_import.py) |
 | 商品链接导入与多图浏览 | 在商品库粘贴拼多多、抖音商城或 17 网分享内容。预览可切换已读取的图片，导入时首图作为封面，其余图片保留在商品相册。读取失败时可重新读取，符合条件时可手动上传。 | [链接导入](../frontend/src/components/ProductLinkImport.tsx) · [商品相册](../frontend/src/components/ProductPhotoGallery.tsx) · [本机浏览器助手](../frontend/product-browser/) · [多图导入测试](../tests/test_product_import.py) |
+| 亚马逊榜单参考图导入 | 「爆款商品库 → 导入商品 → 亚马逊导入」粘贴美国站 Best Sellers 榜单或单品详情链接。按排名选择前 N 件或逐件勾选；悬停缩略图可放大，展开详情图库可逐图勾选、全选最多 10 张并指定封面。选图自动勾选对应商品，仅提交所选内容。 | [选图界面](../frontend/src/components/AmazonProductImport.tsx) · [公开页读取](../mediaforge/rag/amazon_product_import.py) · [解析用例](../tests/test_amazon_product_import_preview.py) · [验收](#商品导入与恢复) |
+| 商品自定义显示名与备注 | 在商品库详情分别编辑企业私有商品的显示标题和辨认备注。标题用于商品卡片、详情与检索；备注显示在卡片销量下方，也可搜索。SKU、来源与商品描述保持独立，字段留空可清除。 | [商品库编辑](<../frontend/src/app/(app)/products/page.tsx>) · [商品标题及备注 API](../mediaforge/gateway/routers/products.py) · [显示名迁移](../alembic/versions/20261201_0100_add_product_display_title.py) · [备注迁移](../alembic/versions/20261201_0200_add_product_note.py) · [租户隔离与数据保留测试](../tests/test_product_delete.py) |
+| 商品原图排序与跳过图位 | 「图片创作 → 自有商品补充照片」上传或从当前商品相册选取同色的正面、背面和细节图。换款后核对新商品颜色并补齐各图位仍需要的照片。开跑前读取指定原图，原图失效时仅受影响图位失败，并提示缺失的照片角色。任务审图按版本回显实际使用的原图和顺序。 | [图片表单](../frontend/src/components/SkuForm.tsx) · [商品相册选图](../frontend/src/components/SkuCatalogPhotos.tsx) · [图位模型](../mediaforge/models/job.py) · [生成与质检](../mediaforge/workers/image/base.py) · [Worker 回归](../tests/test_image_workers.py) · [任务回归](../tests/test_tasks_list.py) |
 | 商品可见性管理 | 在商品库隐藏本企业的公共参考条目，可在「已隐藏」恢复。企业私有商品提供删除操作。 | [商品 API](../mediaforge/gateway/routers/products.py) · [隐藏、恢复和删除测试](../tests/test_product_delete.py) |
-| 亚马逊调研 | 从工作台或侧栏打开「亚马逊调研」，可通过页头「打开 Amazon 美国站」在新标签页查找商品。单品、类目和店铺共用可恢复任务与历史。单品采集商品详情、最多 5 个搜索词、最多 4 个候选详情和四种评论样本；查看九个 REQ 专题、证据和下载，编辑成本/Listing/图片需求并串联图片创作。数据不足单项标明，不补造估算。品牌店铺提交一个美国站链接即可识别首页并逐页采集，查看来源、状态、产品组合、价格带、归档、新品样本变化与公开竞品，核对销量与营收情景、生命周期、价带和增长机会，展开同配色尺码。可下载带采样范围的逐栏目快照，从「历史记录」恢复或重试失败项。 | [调研页面](<../frontend/src/app/(app)/research/page.tsx>) · [任务模型](../mediaforge/models/amazon_product.py) · [任务 API](../mediaforge/gateway/routers/amazon_research.py) · [单品编排](../mediaforge/orchestrator/amazon_product.py) · [商品采集](../mediaforge/rag/amazon_product_collection.py) · [专题规则](../mediaforge/workers/amazon_product_analysis.py) · [财务规则](../mediaforge/workers/amazon_product_finance.py) · [采集样本](../tests/test_amazon_product_collection.py) · [任务状态样本](../tests/test_amazon_product_runs.py) · [店铺编排](../mediaforge/orchestrator/amazon_research.py) · [栏目采集](../mediaforge/rag/amazon_store_collection.py) · [采集与恢复测试](../tests/test_amazon_store_depth.py)。按[调研流程](#亚马逊调研)复核站点入口、REQ-021–029 与 REQ-001。 |
-| 亚马逊调研工具（REQ-039–044） | 在「亚马逊调研 → 调研工具」运行关键词、Listing、PPC、FBA、到岸成本或 HS 查询。查看来源和缺项，下载 JSON 或从当前浏览器的「工具历史」恢复。 | [工具面板](../frontend/src/components/research/AmazonScriptTools.tsx) · [接口模型](../mediaforge/models/amazon_script_tools.py) · [验收步骤](#调研工具req-039044) · [固定样本测试](../tests/test_amazon_script_tools.py) |
+| 亚马逊调研 | 从工作台或侧栏打开「亚马逊调研」。顶部可切换市场调研、调研工具、定时监控与运营技能；页头提供历史记录和 Amazon 美国站入口。市场调研的选填参数集中在「补充调研条件」。单品、类目和店铺共用可恢复任务与历史。单品采集商品详情、最多 5 个搜索词、最多 4 个候选详情和六组公开评论；查看九个 REQ 专题、证据和下载，编辑成本/Listing/图片需求并串联图片创作。数据不足时相应项标为未知。品牌店铺提交一个美国站链接即可识别首页并逐页采集，查看来源、状态、产品组合、价格带、归档、新品样本变化与公开竞品，核对销量与营收情景、生命周期、价带和增长机会，展开同配色尺码。可下载带采样范围的逐栏目快照，从「历史记录」恢复或重试失败项。 | [调研页面](<../frontend/src/app/(app)/research/page.tsx>) · [任务模型](../mediaforge/models/amazon_product.py) · [任务 API](../mediaforge/gateway/routers/amazon_research.py) · [单品编排](../mediaforge/orchestrator/amazon_product.py) · [商品采集](../mediaforge/rag/amazon_product_collection.py) · [专题规则](../mediaforge/workers/amazon_product_analysis.py) · [财务规则](../mediaforge/workers/amazon_product_finance.py) · [采集样本](../tests/test_amazon_product_collection.py) · [任务状态样本](../tests/test_amazon_product_runs.py) · [店铺编排](../mediaforge/orchestrator/amazon_research.py) · [栏目采集](../mediaforge/rag/amazon_store_collection.py) · [采集与恢复测试](../tests/test_amazon_store_depth.py)。按[调研流程](#亚马逊调研)复核站点入口、REQ-021–029 与 REQ-001。 |
+| 单品评论、财务复算与媒体审阅（REQ-024／025／027） | 补录授权评论，查看带原文的使用场景、差评优先级和评论变体证据。在成本专题补录参数并用当前快照复算。在媒体专题播放视频，保存人工观察、评分与实测尺寸，或记录无法查看的原因。 | [评论表单](../frontend/src/components/research/AmazonAuthorizedReviewFields.tsx) · [专题报告](../frontend/src/components/research/AmazonProductReport.tsx) · [媒体审阅](../frontend/src/components/research/AmazonMediaReview.tsx) · [快照写入](../mediaforge/db/amazon_research_store.py) · [验收](#单品评论财务复算与媒体审阅) |
+| 亚马逊调研工具（REQ-039–044） | 在「亚马逊调研 → 调研工具」按工作目标找关键词、Listing、PPC、FBA、到岸成本或 HS 查询。FBA 支持公英制换算。查看来源、输入和缺项，下载 JSON，或保存为项目后在另一设备重新打开。 | [工具面板](../frontend/src/components/research/AmazonScriptTools.tsx) · [项目存储](../mediaforge/db/research_workspace_store.py) · [验收步骤](#调研工具req-039044) · [固定样本测试](../tests/test_amazon_script_tools.py) |
 | 品牌店铺综合报告（REQ-010／011） | 「亚马逊调研 → 品牌店铺 → Amazon 调研工作台」默认打开店铺综合报告；产品组合、竞争定位、销量与营收估算、增长策略与运营建议可分别预览和下载。 | [现有工作台](../frontend/src/components/research/AmazonResearchWorkspace.tsx) · [报告组装](../mediaforge/workers/amazon_research_export.py) · [运营建议规则](../mediaforge/workers/amazon_store_recommendations.py) · [验收](#店铺综合报告和运营建议) |
 | 类目深调研（REQ-012–020） | 「亚马逊调研 → 类目榜单」，自动发现子榜，可指定子榜与成本；在历史恢复报告并下载逐榜证据。 | [类目编排](../mediaforge/orchestrator/amazon_category.py) · [类目采集](../mediaforge/rag/amazon_category_collection.py) · [分析规则](../mediaforge/rag/amazon_category_analysis.py) · [固定样本](../tests/test_amazon_category_depth.py) |
 | 亚马逊调研共用功能（REQ-030–038） | 三种模式完成或部分完成后，在「Amazon 调研工作台」预览、下载专题和证据，重试中文补充，打开来源任务或比较上期。 | [工作台](../frontend/src/components/research/AmazonResearchWorkspace.tsx) · [共用 API](../mediaforge/gateway/routers/amazon_research.py) · [验收场景](#共用调研能力req-030038) |
-| 亚马逊运营技能（REQ-045–095） | 「亚马逊调研 → 运营技能」，分组选择编号，填写事实、假设或授权报表汇总，生成和下载报告。 | [技能面板](../frontend/src/components/research/AmazonSkills.tsx) · [目录与分发](../mediaforge/workers/amazon_skills.py) · [基础技能](#亚马逊运营技能req-045060) · [进阶技能](#进阶运营技能req-061095) |
+| 亚马逊运营技能（REQ-045–095） | 「亚马逊调研 → 运营技能」，分组选择编号，填写事实、假设或授权报表汇总，生成和下载报告。搜索优化可逐条添加关键词，留空缺失的曝光和点击。 | [技能面板](../frontend/src/components/research/AmazonSkills.tsx) · [搜索优化表单](../frontend/src/components/research/AmazonSearchOptimizationFields.tsx) · [目录与分发](../mediaforge/workers/amazon_skills.py) · [基础技能](#亚马逊运营技能req-045060) · [进阶技能](#进阶运营技能req-061095) |
+| 亚马逊定时监控（REQ-065、071、078、091） | 「亚马逊调研 → 定时监控」可设价格、BSR、关键词位置的变化阈值和数据过期时间，从变化记录进入对应传回的样本。 | [页面组件](../frontend/src/components/research/AmazonMonitor.tsx) · [采样及阈值](../mediaforge/db/amazon_monitor_store.py) · [操作与验收](#亚马逊定时监控) |
+| 调研图片需求 | 在单品报告保存文字、自有目标 SKU 及选定的参考图。交接记录按账号与来源版本保存，可在调研工作区或创作页找回。 | [需求存储](../mediaforge/db/research_image_brief_store.py) · [调研页面](<../frontend/src/app/(app)/research/page.tsx>) · [隔离与刷新测试](../tests/test_amazon_product_runs.py) |
+| 调研候选与财务版本 | 在调研报告保存 ASIN，在候选清单核对各来源、负责人、决定和自有 SKU。在单品成本专题复算后查看最近 20 次的假设与结果变化。 | [候选清单](../frontend/src/components/research/AmazonCandidates.tsx) · [候选存储](../mediaforge/db/research_workspace_store.py) · [财务版本](../mediaforge/db/amazon_research_store.py) · [调研测试](../tests/test_amazon_product_runs.py) |
 | 图片创作与拼多多默认值 | 空白表单默认选中拼多多，支持切换平台。亚马逊调研入口预选 Amazon、主图和详情图，创作页顶部显示带入的参考图数量、各图位预览和借鉴要求，纯文字带入也显示 0 张。通过 `POST /api/v1/batch/submit` 提交异步任务，复用任务时恢复原配置。 | [创作入口](<../frontend/src/app/(app)/batch/page.tsx>) · [表单预览](../frontend/src/components/SkuForm.tsx) · [逐图选择](../frontend/src/components/research/AmazonGalleryReferences.tsx) · [参考图下载](../mediaforge/workers/image/amazon_reference.py) · [批量提交 API](../mediaforge/gateway/routers/batch.py)。按[调研流程](#亚马逊调研)核对带入、复用和失败处理。 |
-| 工作台与任务详情 | 在工作台查看需要处理的任务，可隐藏单条提醒。通过「全部任务」进入详情，核对 SKU、进度、素材及失败原因。 | [工作台](<../frontend/src/app/(app)/dashboard/page.tsx>) · [任务详情](<../frontend/src/app/(app)/tasks/page.tsx>) · [任务 API](../mediaforge/gateway/routers/tasks.py) · [任务测试](../tests/test_tasks_list.py)。隐藏一条提醒并刷新，核对提醒数量及任务列表。 |
-| 单图补生成 | 在任务详情的「失败原因」对单张或全部可补生成的失败图操作，可填写修改要求。复核结果回到原任务，已成功的图片仍能打开。 | [失败处理组件](../frontend/src/components/TaskFailureSummary.tsx) · [补生成测试](../tests/test_tasks_list.py) |
-| 图片生成服务切换 | 在「设置 → 图片生成服务」为每套配置保存名称、API 地址、API Key 和模型。可尝试读取模型列表、手动填写模型 ID，在多套配置与系统配置间切换。复核刷新后的启用项与正确的模型路由。 | [图片服务设置](../frontend/src/components/ImageProviderSettings.tsx) · [图片服务 API](../mediaforge/gateway/routers/image_provider.py) · [图片服务测试](../tests/test_image_provider.py) |
-| 智能助手 | 对话检索参考图，按确认卡片核对生成配置，确认后提交任务并跟踪进度。 | [助手 API](../mediaforge/gateway/routers/agent.py) · [助手工具](../mediaforge/orchestrator/agent_tools.py) · [任务确认测试](../tests/test_agent_production_controls.py) |
+| 工作台与任务详情 | 在工作台查看七天统计、需要处理的任务及采样范围。「全部任务」按 SKU、平台、状态和日期筛选，进入详情查看逐项进度，也可暂停、继续或取消还未执行的项目。 | [工作台](<../frontend/src/app/(app)/dashboard/page.tsx>) · [任务详情](<../frontend/src/app/(app)/tasks/page.tsx>) · [任务 API](../mediaforge/gateway/routers/tasks.py) · [任务测试](../tests/test_tasks_list.py) |
+| 原图审阅与交付 | 在任务详情打开「人工审图」，对照商品原图，填写审图理由并为每个图位选定交付版本。可按 SKU、平台筛选打包，包内按图位命名，清单记录缺项。 | [审图页面](../frontend/src/components/TaskImageReview.tsx) · [审图 API](../mediaforge/gateway/routers/task_review.py) · [素材验收](#人工审图与交付) |
+| 生成依据、模型对照与品牌模板 | 在审图弹窗核对该版本的实际模型、尺寸、图位规则和提示来源。在已结束任务中输入同组商品的任务编号，比较首轮通过、保真错误、耗时和估算。在「图片创作 → 品牌模板」保存、应用或移除账号内的生成设置。 | [图片 Worker](../mediaforge/workers/image/base.py) · [模型对照](../frontend/src/components/TaskModelComparison.tsx) · [品牌模板](../frontend/src/components/BrandImageTemplates.tsx) · [素材验收](#人工审图与交付) |
+| 单图补生成 | 在「失败原因」选择失败图，或在「人工审图」把当前版本标为「需修图」，由运营或管理员提交该图位的修改要求。新旧版本可对照，其他图位的定稿继续可交付。 | [失败处理组件](../frontend/src/components/TaskFailureSummary.tsx) · [审图入口](../frontend/src/components/TaskImageReview.tsx) · [补生成测试](../tests/test_tasks_list.py) |
+| 图片生成服务切换 | 在「设置 → 图片生成服务」保存服务配置并切换启用项。选定模型和宽高比后，点「读取模型列表并检查能力」，核对档位、请求尺寸及参考图的目录声明，再复核当前启用配置和受影响的别名。 | [图片服务设置](../frontend/src/components/ImageProviderSettings.tsx) · [图片服务 API](../mediaforge/gateway/routers/image_provider.py) · [模型与规则来源](#模型与规则来源) · [图片服务测试](../tests/test_image_provider.py) |
+| 智能助手 | 对话检索参考图，按确认卡片核对图位和预估费用，也可将配置带到创作表单编辑。确认失败时查找原任务回执。 | [助手 API](../mediaforge/gateway/routers/agent.py) · [助手工具](../mediaforge/orchestrator/agent_tools.py) · [任务确认测试](../tests/test_agent_production_controls.py) |
+| 逐项回执与批量预算 | 创作页选择多条草稿，预检、应用模板，估算已报价的图片费用和未知款数。填写合计预算后服务端按每条分配的图片上限重新校验。刷新可查原回执。 | [创作页](<../frontend/src/app/(app)/batch/page.tsx>) · [提交和报价 API](../mediaforge/gateway/routers/batch.py) · [队列恢复](../mediaforge/orchestrator/dispatcher.py) |
+| 任务异常与管理员排障 | 在「任务列表 → 待处理任务」定位异常 SKU，在任务详情补图并打开「异常处理记录」查看提交、入队失败、补图结果或关联的 SKU 重试。管理员可下载任务诊断，在设置页核对迁移、存图和索引。验收时核对成功恢复后待办移出、刷新后仍保留历史。 | [任务 API](../mediaforge/gateway/routers/tasks.py) · [任务状态与审计](../mediaforge/db/job_store.py) · [失败排查](#失败排查顺序) · [任务测试](../tests/test_tasks_list.py) |
+| 免计费演示与工作区角色 | 工作台打开合成服装样例，使用同一审图和交付入口。管理员在「设置 → 工作区角色」分配运营或审图职责。 | [演示编排](../mediaforge/orchestrator/onboarding.py) · [角色设置](../frontend/src/components/WorkspaceRoles.tsx) · [演示与交付权限测试](../tests/test_tasks_list.py) |
+| 备份和恢复 | 管理员在维护窗口保留 PostgreSQL 与 MinIO 的成套快照，在隔离目标按商品、相册和任务版本复核。 | [备份恢复步骤](#备份与恢复) · [Windows 启动和诊断](../scripts/mediaforge.ps1) |
+| 本地首装与诊断 | 配置本地密钥和密码后按「快速开始」构建镜像、启动服务、建账号。用免计费示例核对登录、原图读取、审图和下载。 | [快速开始](../README.md#快速开始) · [Windows 脚本](../scripts/mediaforge.ps1) · [MinIO 镜像](../Dockerfile.minio) |
 
 ## 亚马逊调研
 
@@ -34,7 +49,7 @@
 
 - **中文和来源（030、031、038）**：`TranslationStage` 复用配置的文本模型和词表。中文与原文分开保存，可在工作台展开核对；缺译保留原文，不影响已有报告。报告与证据区分公开观测、估算、用户输入和未知，标明站点 US、采集范围、时间、币种、来源及分析口径。接口拒绝非美国站；页面实际币种可不同于美国站报告币种，不自动换汇。
 - **报告与历史（032、034）**：`GET /api/v1/research/amazon/runs/{id}/reports` 返回目录，`/reports/{section}` 或 `/reports/full` 返回 Markdown，`/evidence` 返回结构化证据 JSON，`/comparison` 返回同一企业、账号、模式和规范来源的最近一期可用快照。只有双方覆盖的已采范围参与比较；没有同期或可比指标显示未知。类目和产品分别保留 5／9 个专题，店铺五专题中的营收、增长等未取得证据的项目显示未知，不从评分量推算。
-- **进度、补译及降级（033、037）**：原任务的恢复与指定失败项重试继续可用。`POST .../retry?target=translation` 仅将已有报告的中文补充阶段置为待处理；已有原文、译文和成功采集不清空。公开页面受限、样本空或缺失时查看逐项状态；可填「补充公开或授权资料」保存有权提供的文字，不向该文字内的链接发起访问，也不合入公开样本统计。
+- **进度、补译及降级（033、037）**：原任务的恢复与指定失败项重试继续可用。`POST .../retry?target=translation` 仅将已有报告的中文补充阶段置为待处理；已有原文、译文和成功采集不清空。公开页面受限、样本空或缺失时查看逐项状态；可在「补充调研条件」填写「公开或授权资料」保存有权提供的文字，不向该文字内的链接发起访问，也不合入公开样本统计。
 - **结果串联（035）**：在类目机会表展开对应 ASIN，可调研单品或核对公开品牌店铺；店铺链接只在点击时尝试从该商品的美国站公开页读取。目标任务保存来源任务、所选 ASIN 和调研方向，按同一企业和个人权限打开。继续使用单品专题已有的图片需求带入路径。
 
 **验收（036）**：用 Oakgarden、LEGO、服装榜单、`B0033SHO4Q` 与服装 ASIN `B0HNJFCDNL` 各跑一次；同一输入再跑一期后比对历史，抽查专题 Markdown、原始 JSON、类目跳转、重试及图片表单。将任务 ID、实采数量和失败原因记录在验收证据中。不用登录绕过 Amazon 限制；模拟的 ASGI/数据库测试与登录后的真实结果分开计。部署先更新 Gateway 和 `low` worker 后再更新页面；扩展 JSON 快照，无新增迁移。
@@ -43,11 +58,13 @@
 
 ### 入口与操作
 
-在调研页填入任意内容，再点页头右侧的「打开 Amazon 美国站」。确认新标签页打开 `https://www.amazon.com/`，切回调研页后可以继续编辑原输入，也可以粘贴刚复制的商品、类目榜单或店铺链接。
+默认进入「市场调研」，选择单品调研、类目榜单或品牌店铺，再填写主链接和可选联想关键词。「补充调研条件」按模式提供评论、成本、子类目或公开与授权资料。页头的「Amazon 美国站」可直接打开来源网站。确认新标签页打开 `https://www.amazon.com/`，切回调研页后可以继续编辑原输入，也可以粘贴刚复制的商品、类目榜单或店铺链接。
+
+在任一功能面板都可打开页头的「历史记录」，选择原任务后回到市场调研并显示报告。切换顶部入口会保留本页已填写的表单及工具结果。桌面验收检查四个入口及主表单一屏可达，窄屏验收检查导航与工具选项两列排列、输入项依次换行，并验证折叠区的必填项提示可自动展开。
 
 调研表单关闭浏览器自动填充历史。验收时聚焦链接或联想词输入框，检查浏览器历史下拉框不遮挡页面，并粘贴链接按回车提交。
 
-1. **单品深度调研（REQ-021–029）。** 填写 Amazon 美国站商品链接或 10 位 ASIN，可补充评论片段和成本输入。后台任务分别采商品页、最多 5 组查询（每组最多 30 张卡片）、最多 4 个候选详情及 1／2／3 星与近期评论页（每组只读第一页、最多 10 条正文），保存子项状态、URL 和采集时间。九个专题可独立查看和下载；原始证据提供 JSON。搜索结果数、样本内位置和品牌分布不代表搜索量、长期排名或市场份额；候选保留入选查询及理由。评论分别标明公开与手动来源，受限时保留已有数据和原因。售价保留页面币种，不自动换汇；销量需同站点同类目且 BSR 匹配的有日期、有来源的对标，人工费用不是内置费率。Listing 草案可编辑，商品参数需用户核验。图片专题提供七个基础图位、可选 A+ 图位和两段视频规划；选中的需求可带入现有图片创作。截图由镜像内 Chromium 离线渲染同次公开 HTML 的首屏，省略外部资源，缺少渲染器或捕获失败不影响报告；图像内容和质量未核实的项目保留未知。
+1. **单品深度调研（REQ-021–029）。** 填写 Amazon 美国站商品链接或 10 位 ASIN，可补充评论片段、授权评论和成本输入。新任务采商品页、最多 5 组查询（每组最多 30 张卡片）、最多 4 个候选详情及 1 至 5 星和近期评论页（每组只读第一页、最多 10 条正文），保存子项状态、URL 和采集时间。九个专题可独立查看和下载，原始证据提供 JSON。搜索结果数、样本内位置和品牌分布仅描述已采样本。候选保留入选查询及理由。售价保留页面币种。销量需同站点同类目且 BSR 匹配的有日期、有来源的对标，缺匹配时销量显示未知。Listing 草案可编辑，商品参数需用户核验。图片专题提供七个基础图位、可选 A+ 图位和两段视频规划，选中的需求可带入图片创作。截图离线渲染本次公开 HTML 首屏，省略外部资源。实际画面通过下述媒体审阅入口检查。
 2. **类目榜单。** 粘贴美国站 Best Sellers 链接，例如 `https://www.amazon.com/gp/bestsellers/fashion`。主榜保留前 30 个可识别商品，最多采集 5 个子榜，每榜最多 20 件。可指定子榜和利润假设。结果支持逐榜查看、下载和跳入单品调研；原单页 API 保持兼容。
 3. **品牌店铺。** 粘贴带有 `/stores/` 和 `/page/` 的 Amazon 美国站店铺或栏目地址，只提交一次。也可从单品报告打开品牌店铺。采集从提交页查找品牌首页和导航，继续读取公开可发现的栏目和下拉子栏目。栏目按 UUID 去重，最多 30 个，商品卡片每栏最多 30 个 ASIN。查看「店铺栏目采集」里的原链接、最终链接、采集时间、方式、样本数量及原因。空页指公开导航或内容可以读取，页面没有可取样商品。动态占位、无法识别的结构或达到上限会显示样本不完整。Amazon 拒绝访问、拦截、超时或确定属于其他店铺时记录失败。
 4. 各模式都可填搜索联想词种子并下载 Markdown。店铺还可在「店铺栏目采集」下载同一任务的 JSON，按栏目保留原样本、主图、公开报价及原币种、评分和评分数。Amazon 美国站请求设置 USD 和英语显示偏好，取样仍以页面返回的币种为准。样本汇总按 ASIN，商品可回查所在栏目。联想读取失败时，已有栏目结果仍可查看和下载。
@@ -61,6 +78,16 @@
 店铺翻译复用已配置的文本模型（`OPENROUTER_API_KEY`、`OPENROUTER_BASE_URL`、`AGENT_MODEL`）。通用栏目使用词表，每次任务对其余字段最多翻译两批，每批 35 个。缺译时页面继续显示原名称、ASIN、主图和链接。旧同步接口的翻译与返回格式保持原有行为。
 
 新版本启用店铺任务前，先执行 `uv run alembic upgrade head`，再更新 Gateway、监听 `low` 队列的 Celery worker 和前端。用 `/ready` 核对 PostgreSQL、Redis，提交一次品牌店铺，检查任务能从排队到完成或部分完成。需要回退时可切回原应用版本并保留新增的快照表，确认导出或另行备份之后再决定是否回退迁移。
+
+#### 单品评论、财务复算与媒体审阅
+
+- **REQ-024。** 在单品表单展开「补充调研条件」，找到「评论样本」，点击「添加授权评论」，最多录入 20 条。正文和来源说明必填，星级、日期、变体、购买验证与有用票数按原资料填写。公开覆盖按五个星级和近期六个入口分别去重，目标各 10 条，登录跳转等失败原因随子项保存。打开报告的「评论声音、主题与改进机会」，检查去重星级分布、带原文和来源的购买与使用场景、按 1–2 星提及次数排序的改进优先级和变体验证覆盖。时间分段需要至少两个可解析日期。对目标商品页明确列出的一个同家族 ASIN 额外采样，只有两个 ASIN 同时出现同一 Amazon 评论 ID 时才列出共享证据。定点重试保留已采成功项。
+- **REQ-025。** 在「价格、成本与利润情景」打开「补录成本与销量标定」。填写成本参数及同站点、同类目、BSR 一致的带日期和来源的标定，点「保存并复算」。`PUT /api/v1/research/amazon/runs/{id}/product-costs` 以当前企业和账号的已结束单品任务为单位保存参数，复用快照和现有财务规则。页面、决策与下载报告使用同批参数。采集时间、原始任务输入和人工审阅保留，复算不入采集队列。可清空输入并保存。BSR 和类目缺少匹配标定时销量仍显示未知。
+- **REQ-027。** 在「现有媒体逐项审阅」切换图位，可查看原图或播放视频，也可打开原始媒体。看清画面后填写观察和 1–5 分人工评分。浏览器实际解码取得的宽高随已查看的审阅保存，页面提供的尺寸保留为来源字段。无法查看时记录原因，评分和实测尺寸留空。`PUT /api/v1/research/amazon/runs/{id}/media-review` 绑定媒体类型、1 起算图位、原链接及采集时间。无权访问返回 `404`，任务仍在运行或媒体快照不匹配返回 `409`。重复提交相同审阅保留原审阅时间。
+- **部署与回退。** 本次扩展现有任务输入和快照 JSON，无新增迁移。先更新 Gateway 和 `low` worker，再发布前端。需要回退时先暂停新单品提交，待执行中的任务结束后导出需保留的记录。
+- **复核。** 用带来源和星级的评论检查原文、主题和覆盖。保存一次可播放视频的观察与实测宽高，再保存一条无法查看的原因。补录标定和成本后从历史恢复任务，核对页面、专题下载和原采集时间。使用 `uv run pytest -q tests/test_amazon_product_runs.py tests/test_amazon_product_collection.py tests/test_amazon_product_analysis.py` 覆盖采样、权限、复算与重试。
+
+本轮在 Windows 隔离测试配置执行 `pytest -q`，356 项通过。差评验证规则补充后单跑 `tests/test_amazon_product_analysis.py`，7 项通过。改动的 Python 文件通过 `ruff check`。前端 `npm run lint` 无错误，保留 38 条既有提示，`npm run build` 通过。Edge 与隔离 PostgreSQL 用合成单品任务 `e5338944-3e5a-473f-b8cf-ae44e43017a1` 核对场景原文，播放视频并保存 320 × 192 与人工 4/5 分，添加对标后下载 300／500／700 件三个情景。从历史重开核对视频审阅、成本和原采集时间。本轮使用本地固定素材验证交互，实际 Amazon 评论与视频采集结果见下方公开样本记录。
 
 **商品归档（REQ-002）。** 同一 ASIN 在汇总中只计一次，同时保留每个来源栏目。款式和配色归并只使用 Amazon 卡片规格表，每份表最多保留 100 个关系 ASIN 用于关联。卡片明确标记无变体时计为独立款。只有实际出现在栏目样本里的商品参与计数，证据不足或同一 ASIN 的规格值冲突时显示「待确认」。同配色尺码折叠还需尺码以外的规格保持一致，所有已采 ASIN 均可展开并链接到来源。页面、Markdown 和采集记录同时提供去重 ASIN、已确认款式与配色组的计数以及关系缺项数量。旧任务从原快照补算，原采集时间保持原值。归档规则见 [店铺样本归并](../mediaforge/rag/amazon_store_analysis.py)。
 
@@ -76,7 +103,24 @@ REQ-003 复核时任选一组已采尺码，打开其 ASIN 来源，核对公开
 
 **单品验收记录（REQ-021–029）。** 本次复用调研任务的 JSON 输入和快照列，无新增迁移。已有任务表的环境先更新 Gateway 和 `low` worker，再发布前端；需要回滚旧版本时，先停止新单品提交并导出需要留存的报告，不将新任务交给旧 worker。固定样本在隔离 Python 3.12 容器运行 `pytest -q tests/test_amazon_product*.py tests/test_amazon_research.py tests/test_amazon_store_depth.py tests/test_amazon_category_depth.py`，107 项通过（包括队列派发失败、重复提交、子项重试不重采成功项、账号与企业归属、旧模式兼容）。前端 `npm run build` 和改动范围 ESLint 通过。
 
-2026-11-28 在隔离容器用实际采集/分析模块试读美国站 `B0033SHO4Q`、服装 ASIN `B0HNJFCDNL`，未创建服务器任务。两件均得到九个专题、5 组各 30 张搜索卡片、4 个候选详情及首屏截图；分别取得 30／5 项规格、8／7 张图片，均未采到视频。两件的四组评论子页均返回非允许重定向，未登录或绕过；评论专题保留未知，请用有权提供的样本复核。尚需在部署环境从页面分别提交两件 ASIN，记录任务 ID，核对报告下载、历史恢复、新旧快照和图片表单带入；CI 和上线业务验收尚未验证。
+较早的只读采样直接调用采集模块，未创建服务器任务。`B0033SHO4Q` 和 `B0HNJFCDNL` 均得到九个专题、5 组各 30 张搜索卡片、4 个候选详情及首屏截图，分别取得 30／5 项规格和 8／7 张图片。两件的旧版四组评论子页均返回非允许重定向。后续登录页面验收见下节。
+
+#### 2026-11-28 调研修补验收
+
+从独立本地环境用 Edge 登录，提交五个美国站公开样本。范围为实际网站公开数据、独立 PostgreSQL 和 `low` worker。五个任务均生成可下载报告，因公开证据和补译缺项保留部分完成状态。
+
+| 样本 | 任务 ID | 实际结果 |
+| --- | --- | --- |
+| Oakgarden | `ba94eb13-eabd-4440-9433-38c0760350d7` | 13 个栏目均可读取，101 张商品卡、86 个去重 ASIN。五个专题及原始证据可下载，72 件有有效 USD 报价，2 组竞品可回查，销量和营收保留未知。 |
+| LEGO | `addf0dc0-ba69-4dc7-8e39-32cbc5f0861b` | 30 个栏目中 14 个有样本、16 个为空，124 张商品卡、105 个去重 ASIN。 |
+| Clothing Best Sellers | `f2c7730b-805e-445f-8d09-dde6a0a662d6` | 主榜和 5 个子榜采到 130 张商品卡、127 个去重 ASIN，子榜数量触及采样上限。 |
+| B0033SHO4Q | `48010d91-d703-45e1-aee7-6d6c5f6c0ee7` | 5 组各 30 张搜索卡、4 个候选详情、8 张图、未采到视频。6 组评论入口均记录 `redirect`，公开文字评论 0 条。 |
+| B0HNJFCDNL | `c5022c12-a3dc-4964-8804-e85133d36366` | 5 组各 30 张搜索卡、4 个候选详情、7 张图、未采到视频。6 组评论入口均记录 `redirect`，公开文字评论 0 条。 |
+
+- **REQ-036。** 同一账号在独立浏览器会话可读取历史，另一账号访问同一任务和报告均返回 `404`。比较复采快照后，单独重试 `reviews-one`，验证 10 个已成功的商品、搜索和竞品子项保持原值。测试环境故意使补译服务不可用，补译失败后保留原文及已采证据。类目选择 `B00JUM2VAQ` 后验证从同一采样来源发起单品和店铺任务。从玩偶报告选择两张参考图，验证图片创作页显示两张预览且链接与图位一致。
+- **REQ-024／025／027。** 用一条合成评论验证表单、星级、日期、变体、已购、来源及导出，公开覆盖仍计 `0/10`。两件单品均有当前 BSR，精确标定证据缺失时销量保持未知。通过浏览器打开实际 B0033SHO4Q 第 8 张图片，保存人工观察和 4/5 分，检查报告重开及导出；其余未经审核的媒体继续显示未知。
+- **REQ-010／011。** 用 Oakgarden 的同份任务下载产品矩阵、竞品、营收、增长及摘要。核对增长专题的评论、广告、促销验证计划及相关 ASIN 和来源；Listing 与库存缺证时不生成建议。代表款缺同一 ASIN 的公开购买下限和对应有效报价，店铺销量与营收仍为未知。
+- **检查结果。** `npm ci`、`npm run build`、`npm audit --audit-level=high` 通过，审计为零项。`npm run lint` 错误为零，保留既有 38 个提示。后端全量 `pytest -q` 356 项通过。改动 Python 文件的 `ruff check` 通过；全库和 Amazon 测试同口径的历史 Ruff 问题维持 256 项。上线环境、实际授权评论、可用翻译服务及销量标定数据仍需验证。
 
 **产品组合与价格带（REQ-004）。** 在店铺结果打开「产品组合与价格带」。全店采样汇总以去重 ASIN 为单位，选择登记顺序中第一个有效 USD 单价。价带按 15、25、40、60 USD 分段，包含下界，排除上界。占比按具有有效 USD 单价的 ASIN 计算，单列没有价格以及非 USD、区间或无法确认为有效单价的商品。展开价格带可跳到用于计算的栏目商品。各栏目显示样本量、有效价位数、评分均值与公开评分数中位数，保留样本数。公开评分数可能跨同款共享，领先款每个确认同款组取一个最高公开评分数的 ASIN。
 
@@ -130,7 +174,7 @@ REQ-001 复核可从 [Oakgarden 高领上衣栏目](https://www.amazon.com/store
 
 ### 调研工具（REQ-039–044）
 
-从侧栏进入「亚马逊调研」，展开「调研工具 · 采样、费用与归类」。保留原单品、类目、店铺、图片带入与历史入口。新工具通过 `POST /api/v1/research/amazon/tools` 收发按 `tool` 区分的请求与报告，使用原会话或 API Key 权限，同一路由 `8/minute`。例如关键词请求 `{"tool":"keywords","site":"US","keyword":"linen pants"}`，成功报告含 `report_id`、`schema_version`、`site`、`collected_at`、`status`、`samples` 和去重后的 `keywords`。不支持的站点、链接或参数返回 `422`；采样槽位忙时返回 `503`；外部样本失败返回带失败状态及原因的报告。日志只记录报告标识、工具、状态与耗时，不记录请求和响应正文。
+从侧栏进入「亚马逊调研」，点击顶部「调研工具」。保留原单品、类目、店铺、图片带入与历史入口。新工具通过 `POST /api/v1/research/amazon/tools` 收发按 `tool` 区分的请求与报告，使用原会话或 API Key 权限，同一路由 `8/minute`。例如关键词请求 `{"tool":"keywords","site":"US","keyword":"linen pants"}`，成功报告含 `report_id`、`schema_version`、`site`、`collected_at`、`status`、`samples` 和去重后的 `keywords`。不支持的站点、链接或参数返回 `422`；采样槽位忙时返回 `503`；外部样本失败返回带失败状态及原因的报告。日志只记录报告标识、工具、状态与耗时，不记录请求和响应正文。
 
 | 编号 | 操作与验收产物 | 实现 |
 | --- | --- | --- |
@@ -145,13 +189,19 @@ REQ-001 复核可从 [Oakgarden 高领上衣栏目](https://www.amazon.com/store
 
 FBA 以配送日和各库存月选择费率。内置配送表覆盖非服装、非危险品、小号标准件的 `≤2/4/6 oz` 档；其他尺寸、重量或特殊品类可填具版本及有效期的 Seller Central 单件报价。佣金为表单列出的计费类目；旺淡季仓储按实际月份日数拆分，超出版本或缺少必要选项时不填默认费率。账号相关的入库配置、退货、移除等按实际录入。到岸成本不沿用参考脚本的章级平均税率、不用 CIF 代替美国海关计税价格，且不自动推定协定或附加税。没有输入明确的税费与换汇依据时保留缺项，不给最终合计。
 
+在「FBA 费用计算 → 包装尺寸和重量」默认用厘米填写包装长宽高，用千克填写实际称重。查看各输入框下方的英制换算值，或切换到「英制单位」直接输入。切换保留已录入的测量值，提交给计算接口的仍为英寸和磅，换算最多保留四位小数。验收时输入 `15.24 × 10.16 × 1.27 cm` 和 `0.05669904625 kg`，确认预览及计算请求为 `6 × 4 × 0.5 in` 和 `0.125 lb`。切到英制再切回来，检查原输入保留，并核对两种录入方式的费用一致。REQ-059 运营技能使用同一表单。
+
+在「FBA 费用计算 → 单件服务费」点击「添加服务费」，录入名称、单件美元金额、费率版本或报价编号与有效日期。人工配送报价和单件服务费的链接均为选填，填写时须为不含账号凭证的 HTTPS 地址。报告将覆盖配送日的报价计入费用，标为「人工提供」，并显示报价编号或费率版本与有效期。点击日期框右侧的日历图标选择日期，也可直接用键盘填写。误点添加时可以直接点「删除本项」关闭弹窗。保存后可在清单或编辑弹窗中删除费用。REQ-059 运营技能也使用同一表单。
+
+验收时检查深色界面下的日历图标，依次选取日期。删除一项空白草稿后，核对计算请求中的服务费仍为空。添加两项费用，其中一项留空链接，编辑并保留该项、删除另一项。再次计算，确认报告计入保留项的金额，显示纯文本报价编号、有效期及「人工提供」。尝试提交 HTTP 链接或结束日期早于开始日期的报价，分别核对校验提示。
+
 本次没有数据库迁移、队列或新环境变量。部署时后端先更新 `/amazon/tools`，再更新前端；回退可切回旧前端及 Gateway，原报告与店铺任务不受影响。新工具历史留在浏览器，不会被旧版本读取。
 
 按需求文档第 10 节记录实际采集数量、报告 ID、测试环境和未覆盖项。固定样本和旧历史回归入口：`uv run pytest -q tests/test_amazon_script_tools.py tests/test_amazon_research.py tests/test_amazon_store_depth.py`。前端按上述入口运行至少一轮六项，复核 JSON 下载、刷新后恢复、部分失败重试及旧调研入口；实际费率由授权卖家后台或进口资料复核，固定样本不作为线上实采或上线验收。
 
 #### 本地验收记录
 
-Windows x64、Python 3.12、Node 24。上述 `pytest` 命令通过 46 项；`npm run build` 和本次变更文件的 ESLint 通过。全量 `npm run lint` 仍在未改动的 `ProductImportDialog.tsx:166` 报 `react-hooks/refs`，未将无关修复纳入本次范围。Edge 使用本地固定样本服务走六项页面流程，复核了 REQ-039 的失败项重试和 REQ-044 的 JSON 下载、刷新后恢复。实采指在同一开发环境直接访问 Amazon 美国站或 USITC 公共接口，不代表生产部署验收。
+Windows x64、Python 3.12、Node 24。前次上述 `pytest` 命令通过 46 项；`npm run build` 和当次变更文件的 ESLint 通过。前次全量 lint 中 `ProductImportDialog.tsx` 的 `react-hooks/refs` 错误已在后续调研修补中修复。Edge 使用本地固定样本服务走六项页面流程，复核了 REQ-039 的失败项重试和 REQ-044 的 JSON 下载、刷新后恢复。实采指在同一开发环境直接访问 Amazon 美国站或 USITC 公共接口，生产部署另行验收。
 
 | 需求编号 | 开发范围或变更位置 | 验收记录 | 证据位置 | 状态 |
 | --- | --- | --- | --- | --- |
@@ -164,7 +214,7 @@ Windows x64、Python 3.12、Node 24。上述 `pytest` 命令通过 46 项；`npm
 
 ### 亚马逊运营技能（REQ-045–060）
 
-展开「亚马逊调研 → 运营技能」，在「基础运营」按编号选择、填写、点击「生成技能报告」，可下载 JSON。`GET /api/v1/research/amazon/skills` 返回表单定义，`POST /api/v1/research/amazon/skills/{req}` 使用 `{ "values": {...} }` 生成报告；059 额外传同 REQ-042 的 `fba` 对象。接口沿用会话或 API Key 权限，不记录报表正文、不自动保存到服务器历史。授权数据使用用户明确提供的汇总；不登录 Seller Central、不发起广告、促销、资质申请或入仓操作。
+点击「亚马逊调研 → 运营技能」，在「基础运营」按编号选择、填写、点击「生成技能报告」，可下载 JSON。`GET /api/v1/research/amazon/skills` 返回表单定义，`POST /api/v1/research/amazon/skills/{req}` 使用 `{ "values": {...} }` 生成报告；059 额外传同 REQ-042 的 `fba` 对象。接口沿用会话或 API Key 权限，不记录报表正文、不自动保存到服务器历史。授权数据使用用户明确提供的汇总；不登录 Seller Central、不发起广告、促销、资质申请或入仓操作。
 
 | 编号 | 复核产物 |
 | --- | --- |
@@ -198,7 +248,9 @@ Windows x64、Python 3.12、Node 24。在仓库根目录运行 `uv run pytest -q
 
 ### 进阶运营技能（REQ-061–095）
 
-在「运营技能」选择「经营与增长」「数据分析」或「店铺与供应链」中的编号。按表单列顺序用 `|` 分隔，同一条记录占一行。日期采用 `YYYY-MM-DD`，百分数填写 `10` 表示 `10%`。输入来源与适用站点或日期；用户提供的数据不等于平台验证，跨站结果是按输入测算的方案。授权汇总与评论请去除人员、订单和账号标识，不填写凭证。
+在「运营技能」选择「经营与增长」「数据分析」或「店铺与供应链」中的编号。使用多行文本的技能按表单列顺序用 `|` 分隔，同一条记录占一行。日期采用 `YYYY-MM-DD`，百分数填写 `10` 表示 `10%`。输入来源与适用站点或日期；用户提供的数据不等于平台验证，跨站结果是按输入测算的方案。授权汇总与评论请去除人员、订单和账号标识，不填写凭证。
+
+搜索优化（REQ-084）在「搜索词诊断」逐条填写搜索词与相关性。索引和自然排名默认未知。已核实自然排名时可输入名次，搜索样本里没有找到时选「已查未见」。曝光和点击使用同一统计期，缺数据时留空，实测为零时填 `0`。验收时添加两个搜索词，分别留空统计数据与填写 100 次曝光、0 次点击，生成报告后核对点击率为「未知（缺少曝光或点击）」与 `0.00%`。将点击填到高于曝光，确认表单提示并阻止提交。前端转换为兼容既有调用的六列请求，[分析规则](../mediaforge/workers/amazon_skill_analytics.py)与[固定样本](../tests/test_amazon_skill_advanced.py)覆盖缺数和实测值。
 
 维护入口：[字段目录](../mediaforge/workers/amazon_skill_advanced_definitions.py)驱动 API 校验与页面表单；[经营与增长](../mediaforge/workers/amazon_skill_growth.py)、[数据分析](../mediaforge/workers/amazon_skill_analytics.py)、[店铺与供应链](../mediaforge/workers/amazon_skill_storefront.py)分别维护规则。既有及新增技能共享[金额、表格及序列校验](../mediaforge/workers/amazon_skill_support.py)。新增同类型技能时，先确认现有模型、组件和服务能否复用，再登记编号与字段，添加领域处理器和产物断言；不要在页面复制公式。
 
@@ -208,7 +260,7 @@ Windows x64、Python 3.12、Node 24。在仓库根目录运行 `uv run pytest -q
 | REQ-062 | 跨站点 Listing：对照用户提供的目标语言草案，按来源注明的汇率及目标币成本测价。 |
 | REQ-063 | 库存管理：复算库存覆盖、目标件数、在途扣减、交期与库龄。 |
 | REQ-064 | 关键词研究：区分候选长尾与用户提供量，按同口径比较前后期变化及竞争代理。 |
-| REQ-065 | 关键词监控：输入带日期的样本，按时间对齐名次变化，未见不当作最后一名。 |
+| REQ-065 | 关键词监控：可分析带日期的样本，也可定时采集指定 ASIN 在关键词公开搜索样本中的位置和广告标记。 |
 | REQ-066 | Listing 图组：根据已确认卖点、场景和尺寸生成七图位清单。 |
 | REQ-067 | Listing 优化：核对词命中及缺项，给可编辑标题、五点和后台词草案。 |
 | REQ-068 | 否定关键词：按点击门槛、转化及相关性给否定候选，显示历史支出上限而非承诺节省。 |
@@ -240,7 +292,7 @@ Windows x64、Python 3.12、Node 24。在仓库根目录运行 `uv run pytest -q
 | REQ-094 | 批发选品：按授权、首批投入、利润和周转给采购验证及谈判项。 |
 | REQ-095 | 选择「核对 HS 候选」或「用已确认税号计算」。用同一输入与 REQ-043/044 对照：除报告编号和采集时间外结果一致；不能把候选直接当归类结论。 |
 
-接入边界：REQ-065、071、078、091 分析用户提供的时间序列，当前不自动采集或调度；REQ-062 只核对用户提供的译文并测价，不向目标站点同步发布。其余涉及 Seller Central、广告或账号的技能仅生成方案，生产与真实授权数据待业务验收。REQ-095 直接调用现有 `calculate_landed` 与 `lookup_hs`；仅 HS 查询会使用原美国 USITC 公共服务及其超时、样本限制与失败状态。接口可选 `landed`、`hs`；两者均可单独提交，均未填写时返回 `422`。先更新 Gateway 再更新前端，回退两者即可；没有数据库、队列或环境变量变更。
+REQ-065、071、078、091 的手动样本分析可继续使用。自动采集见[亚马逊定时监控](#亚马逊定时监控)。REQ-062 目前支持核对用户提供的译文、测价和下载草稿，目标站点发布待接入。涉及 Seller Central、广告或账号的技能生成方案，真实授权数据待业务验收。REQ-095 直接调用现有 `calculate_landed` 与 `lookup_hs`。仅 HS 查询会使用原美国 USITC 公共服务及其超时、样本限制与失败状态。接口可单独提交 `landed` 或 `hs`，均未填写时返回 `422`。
 
 #### 本地开发与验收记录
 
@@ -251,12 +303,26 @@ Windows x64、Python 3.12、Node 24。在仓库根目录运行 `uv run pytest -q
 | --- | --- | --- |
 | REQ-061–064、066–070、072–077、079–087、088–090、092–095 | 各项字段校验与报告样本逐技能断言，涵盖比例／分母、ASIN、时间序列、库存与费用边界；REQ-095 对比原 HS 与到岸计算结果。 | 本地通过，生产与授权业务验收待做 |
 | REQ-062 | 产出带目标币测算、逐字段文案和核对项的跨站 Listing 草稿；目前未对 Amazon 目标站点发起发布。 | 草稿通过；SP-API 发布未接入 |
-| REQ-065、071、078、091 | 对用户提供的带日期监控样本输出变化；目前不自动调度采集或保存时序。 | 手动样本分析通过；自动监控未实现 |
+| REQ-065、071、078、091 | 手动样本分析和公开页面定时监控。季节性趋势仍需足够跨度的时序样本。 | [定时监控验收](#亚马逊定时监控) |
 
 | 需求编号 | 开发范围 | 验收记录 | 证据位置 | 状态 |
 | --- | --- | --- | --- | --- |
-| REQ-061–094 | 进阶技能目录、表单、领域规则与报告 | 每个编号至少断言一个业务产物，另覆盖重复 SKU、分项超出总量、同 ASIN 口径冲突、非法变体和不可执行价格边界。Edge 查看 4 组 51 个技能，并实操 REQ-063 库存样例。 | [逐项固定样本](../tests/test_amazon_skill_advanced.py) | 本地分析和方案通过；定时采集、跨站发布未实现；授权数据及生产待验收 |
+| REQ-061–094 | 进阶技能目录、表单、领域规则与报告 | 每个编号至少断言一个业务产物，另覆盖重复 SKU、分项超出总量、同 ASIN 口径冲突、非法变体和不可执行价格边界。Edge 查看 4 组 51 个技能，并实操 REQ-063 库存样例。 | [逐项固定样本](../tests/test_amazon_skill_advanced.py) | 本地分析和方案通过；跨站发布待接入，授权数据及生产待验收 |
 | REQ-095 | 两个原脚本的技能入口 | HTTP 固定样本验证原工具与技能输出一致、未授权请求被拒、缺税费不计算总额。Edge 验证 HS 样本显示、税号不自动填入、已知小计 120.00 USD 和 JSON 下载。 | [接口复用测试](../tests/test_amazon_skill_advanced.py) · [原脚本入口](#调研工具req-039044) | 本地通过；未用真实报关资料或实采 HS 验收 |
+
+### 亚马逊定时监控
+
+1. 点击「亚马逊调研 → 定时监控」，输入美国站 ASIN 或商品链接。留空关键词时跟踪页面价、明确标注的标价和购买框报价、可见优惠、同类目 BSR、评分数及页面首次上架日期。填写关键词时跟踪该 ASIN 在最多 30 个可识别搜索结果中的位置和广告标记。两种监控可以同时添加。美国站公开页面可能随会话、地区和库存变化，采样值以每条记录的时间与来源为准。
+2. 添加后等待首次采样，再点「刷新记录」。商品监控的「BSR 趋势」可按类目查看曲线，对照价格、优惠、评分数与上架日期。至少两条有效排名才能绘制，缺报日期留空。搜索列表有样本但目标未出现时显示未观察到，页面超时、限流、空页和缺失字段分别留证。可下载带来源的 JSON、暂停及恢复。删除会同时清除该目标的历史。
+3. Gateway 的 `/api/v1/research/amazon/monitors` 及其 ID 路由按企业和账号隔离。同账号相同 ASIN 与规范化关键词复用目标，最多 20 项，每项保留最近 90 条。Celery Beat 每分钟沿用 `low` 队列检查，每次最多采集 3 项。同一目标按约 24 小时间隔采样。任务先短事务领取、采集完成后凭租约写入，过期可重新领取。暂停时已在途的一条可能写入，服务恢复后每个逾期目标只补采一次。
+4. 部署顺序为 `uv run alembic upgrade head`、Gateway、监听 `low` 的 Celery Worker、Celery Beat、前端。回退时先停止使用新监控任务，再回退应用；如还需回退数据库，修订 `8b28amazonresearch` 会删除监控目标与历史，先导出需保留的记录。
+5. 在监控历史中保存变化阈值与数据过期时间。价格比较同币种，BSR 比较同类目，关键词位置比较广告标记相同的有效样本。失败或目标未出现的观测保留原因，参与计算的指标必须有实值。变化随采样保存，点击变化可定位到对应公开来源。
+
+实现位置及验证见[监控路由](../mediaforge/gateway/routers/amazon_research.py) · [监控存储](../mediaforge/db/amazon_monitor_store.py) · [采样任务](../mediaforge/orchestrator/amazon_monitor.py) · [回归测试](../tests/test_amazon_monitor.py) · [迁移](../alembic/versions/20261129_0100_add_amazon_monitors.py)。
+
+- Windows 本地运行 `tmp/amazon-venv/Scripts/python.exe tmp/run-amazon-gallery-tests.py -q -k amazon`，242 项通过，含监控去重、隔离、租约恢复、读取限流与历史保留。`npm.cmd --prefix frontend run lint` 0 错误，38 条既有警告。`npm.cmd --prefix frontend run build` 成功。
+- 本地 Edge 使用固定 Amazon 响应验证两类监控、暂停恢复、价格与评分数变动、BSR 曲线、JSON 导出、刷新后持久化和删除。Celery Beat 通过内存代理派发配置项，由 `low` Worker 执行入口。Alembic 已生成 PostgreSQL 正反向 SQL，真实 PostgreSQL/Redis 部署联调待验收。
+- 美国站公开页 `B0DMT1FFQF` 单次实测读到页面价 USD 26.39、标价 USD 39.99、884 个评分、优惠文字和两个类目排名；未读到可确认的购买框报价。采样值会随页面变化。
 
 ## 图片生成与失败处理
 
@@ -274,18 +340,46 @@ flowchart TD
     I --> C
 ```
 
-1. [任务分发](../mediaforge/orchestrator/dispatcher.py)建立任务和 SKU 记录，将工作交给 [Celery 任务](../mediaforge/orchestrator/tasks.py)。页面通过任务 API 和 SSE 获取状态。
-2. [生成编排](../mediaforge/orchestrator/batch_graph.py)和[生成节点](../mediaforge/orchestrator/nodes.py)按 SKU 执行。商品原图提供款式、颜色和结构依据，参考图用于提取视觉风格。按所选输出类型生成主图、详情组图、白底图等素材。
-3. [图片 Worker](../mediaforge/workers/image/base.py)执行质检和导出检查，保存实际生成的图片及其结果。生成链路在满足条件的质检失败时自动再试一次。任务可显示已完成、部分失败或失败，有图的失败结果可用于复核。
-4. 任务详情的「失败原因」支持补生成单张或全部可补生成的失败图，可填写修改要求。`POST /api/v1/tasks/{job_id}/repair-images` 将指定输出放回原任务，已成功的图保持可用。任务级「重试」调用 `/retry`，按可重试 SKU 创建关联的新任务。 [失败原因组件](../frontend/src/components/TaskFailureSummary.tsx) · [任务接口](../mediaforge/gateway/routers/tasks.py)
+1. [任务分发](../mediaforge/orchestrator/dispatcher.py)建立任务和 SKU 记录。创作草稿按企业与账号保存在浏览器，同一次提交通过稳定标识查回原任务。分发逐个保存投递状态，Celery Beat 继续处理待投递或回执不明的项目，Worker 使用数据库状态领取 SKU。
+   - 报价和提交都要求每个 SKU 明确选择平台，并至少留下一个可执行图位；缺少平台或图位的请求返回 422。
+   - 暂停和取消适用于普通排队、等待重试和等待补图的 SKU。继续时按保存的图位和修改要求重新投递。已开始的工作可完成，取消后迟到的消息会跳过。
+   - Worker 执行期间持有该 SKU 的 PostgreSQL 锁。Beat 每分钟检查超过两分钟的执行记录，取得锁后按已落库的图位核对结果。若图片齐全，自动结单；有缺项时保留已生成版本，把缺项列入「失败原因」。运营可核对外部结果后只补所缺图位。
+2. [生成编排](../mediaforge/orchestrator/batch_graph.py)和[生成节点](../mediaforge/orchestrator/nodes.py)按 SKU 执行。商品原图提供款式、颜色和结构依据；指定爆款参考时可从该商品封面或相册中选择一张具体图片，所选图片用于提取视觉风格，必须属于该租户可见商品的图库。从商品库详情进入创作时，最后选中的相册图会随商品 ID 一并带入，创作页可在参考图片区再次更换。按所选输出类型生成主图、详情组图、白底图等素材。
+3. 在「自有商品补充照片」上传同色的正面、背面及细节图，也可从已选商品的相册逐张指定用途。可移除已选照片，图位仍需要该照片时会提示补图。换款时带入新记录的封面和颜色，清空上一款的补充照片与必保细节，保留图位选图顺序和跳过设置。进行中的旧商品上传回执不会写入新商品。为各图位选取并排序，首张提供商品视角，后续照片供生成与质检核对可见细节，风格参考排在自有照片之后。未选择时使用封面。缺图时补齐或跳过图位，预检要求每款至少保留一个图位。报价、任务执行和交付均按保留图位计算。[图片 Worker](../mediaforge/workers/image/base.py)执行质检和导出检查，质检退回时按允许的重试次数定点重做并记录各版的原图、参考、模型及规则版本。
+4. 图片 Worker 在调用图片模型前读取并解码图位指定的原图，生成和质检共用这次读取。分阶段生成在创建场景前也检查该阶段用到的封面。原图无法读取时，该图位记录失败照片角色和 0 次出图调用，其他图位继续执行。SKU 的失败原因为原图不可用时，任务中心将其归为「缺少原图」。恢复同一张原图后，在任务详情的「失败原因」补生成受影响的图位。需要更换照片时，从任务详情选择「沿用配置再次生成」，回到创作页重新选图。
+5. 任务详情的「失败原因」支持补生成单张或全部可补生成的失败图，可填写修改要求。`POST /api/v1/tasks/{job_id}/repair-images` 将指定输出放回原任务，已成功的图保持可用。任务级「重试」调用 `/retry`，按可重试 SKU 创建关联的新任务。 [失败原因组件](../frontend/src/components/TaskFailureSummary.tsx) · [任务接口](../mediaforge/gateway/routers/tasks.py)
 
 工作台的「需要处理」区域中，点击任务旁的「隐藏」会收起这条提醒并更新数量，全部隐藏后会收起整个区域。隐藏按任务 ID 记录在当前浏览器中，刷新后仍有效。任务还可从工作台的「全部任务」查看和处理。
 
+### 人工审图与交付
+
+1. 确认各 SKU 的原图和必须保留的服装细节后提交生成。在任务详情的「人工审图」按图位查看成图、对应原图及上一版。
+2. 逐个图位选择通过、退回或弃用，可填写原因。每个图位只保留一个最终版，修改后刷新页面核对审图账号、原因和定稿版本。
+   - 审图人保存「需修图」后，管理员或运营在该图位核对带入的原因和说明，点击「仅补生成这个图位」。任务结束后比较新旧版本，另一个图位的文件和定稿标识应保持一致。
+3. 选定 SKU 和平台后下载 ZIP，核对每个文件与清单中的版本标识。授权导出缺项时再核对缺项原因。业务试产逐图核对款式、颜色、结构、文字与商标。
+4. 展开「查看此版本的生成依据」核对图位实际使用的照片、参考图、模型和平台规则。更改模型配置后，用「核对当前模型和规则」核对差异。旧任务缺少记录时显示未知。
+5. 用同组 SKU、原图、尺寸和图位各运行一次，再完成两组的人工审图。在任务详情打开「用同一组商品比较模型与模板」，核对首轮可用、关键细节错误、最终定稿、执行耗时、尝试和定稿图片估算。更换原图复核不匹配提示。用不同配置测试后，可在创作页保存适用的品牌模板。模板保存在账号和当前浏览器，复用时沿用表单里的商品照片及选定参考。
+6. 复核多图时为同款两色分别建 SKU，从每色的自有图片选背面作主视角、细节作补充，保存并重开草稿。测试更换颜色时确认上一色的照片和必保细节已清除，卖点图继续要求背面和细节。选择新相册照片后核对报价请求与重开草稿均载入新颜色、新照片和指定顺序。撤掉一个缺少指定照片的图位，核对报价和图位预览减一。提交后按图位对照成图、各张原图和颜色，导出时核对缺项清单。
+7. 在隔离测试中，让一张指定背面照片在提交后无法读取，或将分阶段图位的补充细节照片替换为损坏图片。核对失败图位显示对应照片角色、记录 0 次出图调用，并保留其他图位结果。恢复同一对象后补生成失败图，核对原成功版本标识、任务计数和异常清单。
+
+### 商品导入与恢复
+
+1. 在商品库预览表格，核对原始行号、重复项和图像映射。在已有 SKU 的「核对覆盖内容」对照字段原值、新值、原封面和相册张数，再选择全量或先提交有效行。表格行采用一张新封面，提交后在「导入记录」跟踪结果。
+2. 受理后在「导入记录」打开批次。Beat 逐行保存封面、相册和检索索引。存图未完成时可按行续做，索引失败时沿用已保存图片。同一企业的同一 SKU 串行写入，较早的任务占用该 SKU 时，其他商品及其他企业的待导入行可继续处理。重新提交同 SKU 时以较新的导入为准。
+3. 隔离检查可使用体量小的授权图片。先模拟一张相册图片临时失败，再模拟一次索引写入失败。逐次刷新批次核对已存图片计数、失败阶段与重试后的索引状态。
+4. 在「亚马逊导入」粘贴[女式瑜伽裤榜单](https://www.amazon.com/gp/bestsellers/fashion/2371152011/ref=pd_zg_hrsr_fashion)。选前 3 件后取消其中 1 件，展开其余商品的「选择图片」，悬停缩略图核对大图，逐图选取、全选后核对每件最多保留 10 张并指定封面。勾图库图片时对应商品应自动选中；清空图库后仍选中的商品需重新选图或取消商品。提交后预期导入记录仅有 2 行；完成后验收商品库刷新、每款封面和相册顺序。单次最多读取 100 件；实际数量取决于公开页面，详情读取受限时仍可用已取得的榜单封面。媒体仅保存仍被勾选的静态图。
+5. 亚马逊条目使用 `AMAZON-<ASIN>` 作为企业私有 SKU，并保留原商品链接；重复导入同一 ASIN 会更新该条目的封面和相册。导入 API `POST /api/v1/rag/ingest/amazon` 接受 `{"products":[{"asin":"B0CR5NHMB2","title":"示例商品","images":["https://m.media-amazon.com/images/I/51Pds-VK2bL.jpg"]}]}`，按 `images` 顺序保存（首图为封面），返回 `accepted`、`batch_id` 与 `message`。下载失败只标记对应行，按行重试保留先前已存的图片，不绕过亚马逊登录或访问验证。
+
 ## 模型与规则来源
+
+### 工作区角色与变更
+
+管理员可维护同一工作区的角色、企业密钥与图片服务配置，并进行批量清理。运营可提交、补生成和控制任务，也可导出已定稿素材。审图人可退回、批准、设定最终版本和导出。详情页保存审图人、定稿时间和导出人。升级时沿用既有账号的管理权限，管理员可逐个分派。工作区须保留管理员，管理员不能通过此入口修改自己的角色。
 
 | 要查什么 | 入口 |
 | --- | --- |
 | 实际使用的图片服务和模型 | 「设置 → 图片生成服务」查看当前配置。Worker 执行时读取当前启用配置，提交的模型别名匹配时使用其地址、模型 ID 和密钥。系统配置见 [.env.example](../.env.example)，选择逻辑见 [nodes.py](../mediaforge/orchestrator/nodes.py)。 |
+| 模型目录能力 | 在图片服务配置中选择协议、模型和诊断宽高比。OpenAI 兼容协议检查 1K／2K／4K 对应的低／中／高画质，并用 Worker 的算法计算请求像素尺寸。OpenRouter 兼容协议检查分辨率档位和请求宽高比。设置页同时显示参考图输入状态。检查仅请求模型目录。目录遗漏能力字段时显示「服务商未声明」，所选模型缺席时提示能力待确认。 [共享请求参数](../mediaforge/workers/openrouter_client.py) · [OpenRouter 图片模型目录](https://openrouter.ai/docs/api/api-reference/images/list-image-models) · [OpenAI 模型列表](https://developers.openai.com/api/reference/python/resources/models/methods/list) |
 | 平台提示、输出比例和各类型验图说明 | [platform_rules.py](../mediaforge/workers/platform_rules.py) |
 | 图片组内分工 | [detail_page.py](../mediaforge/workers/image/detail_page.py)定义场景图、卖点图、细节特写的生成指令。 |
 | 商品一致性、输出意图、尺寸和边缘纯白等质检 | [图片 Worker 基类](../mediaforge/workers/image/base.py)。审图模型由系统 `QUALITY_MODEL` 配置，任务详情展开 SKU 可查看质检记录。 |
@@ -294,6 +388,8 @@ flowchart TD
 ## 失败排查顺序
 
 先记录任务 ID、SKU、具体图片类型和当前结果。任务详情可以展开 SKU 查看本轮提示词、参考信息及质检记录。按出现异常的位置找证据。
+
+在「任务列表 → 待处理任务」点击 SKU，再在详情的「处理失败」补该图位。展开「异常处理记录」对照提交人、时间、SKU、提交张数及补图结果。可在同一任务重试入队失败的图位。需要另建任务重试未生成 SKU 时，从原任务的记录打开关联任务。执行中的补图达到排队或执行超时门槛后才会出现在待办。补图仍失败时按当前结果重新出现，已恢复的图位退出。另建任务承接的 SKU 以承接任务状态为准，其余 SKU 继续保留原待办。管理员可用「下载任务诊断」核对队列、处理阶段和操作摘要。
 
 | 现象 | 先查哪里 |
 | --- | --- |
@@ -304,6 +400,8 @@ flowchart TD
 | 白底图未通过 | 先看原因属于生成图片边缘检查 `deterministic_checks`，还是最终文件规格 `export_checks`。边缘近白像素不足时，先复核生成图边缘是否有灰底或阴影。 |
 | 任务报告成功但图片无法打开 | 核对素材状态和文件路径，检查登录后的文件接口以及 MinIO 对象。 [文件接口](../mediaforge/gateway/main.py) · [对象存储](../mediaforge/storage.py) |
 
+本地启动时先执行 `docker compose build`，再启动容器。MinIO 和初始化客户端使用 [固定版本源码](../Dockerfile.minio) 构建，初始化成功后 API 和 Worker 才启动。首次验证使用独立 Compose 项目和新数据卷，核对迁移及 Bucket 初始化退出码、API 就绪、登录页及免计费样例下载。
+
 本地启动后可用以下命令检查服务并查看近期日志。API 就绪、队列响应和业务图片验收各有独立证据。
 
 ```bash
@@ -312,7 +410,7 @@ docker compose logs --tail 100 api celery-worker frontend
 docker compose exec -T celery-worker celery -A mediaforge.celery_app inspect ping --timeout=5
 ```
 
-如果 Compose 显示 Worker `unhealthy`，先确认容器的健康检查探测对象。后端镜像的默认健康检查访问 HTTP `/health`，Worker 进程响应可用上面的 `inspect ping` 检查。具体任务仍需核对对应队列和日志。 [后端镜像](../Dockerfile) · [Compose 配置](../docker-compose.yml)
+Compose 的 Worker 健康检查通过 `inspect ping` 核对当前容器的 Celery 节点。遇到 `unhealthy` 时先核对 Broker 和 Worker 日志。定时补偿由 Celery Beat 调度，可用 `docker compose logs celery-beat` 核对最近派发记录。具体任务仍需核对对应队列和日志。 [Compose 配置](../docker-compose.yml)
 
 | 存储 | 用途 |
 | --- | --- |
@@ -320,3 +418,46 @@ docker compose exec -T celery-worker celery -A mediaforge.celery_app inspect pin
 | MinIO | 商品原图、参考图和生成素材 |
 | Redis 与独立的 Redis Broker | 缓存、SSE 事件和 Celery 队列 |
 | Milvus / Zilliz Cloud | 参考商品的向量检索索引 |
+
+## 备份与恢复
+
+管理员可在「设置 → 工作区就绪状态」读取应用版本、迁移当前版本和预期版本、Redis 各优先级待取任务、MinIO 存图及可选索引状态。Windows 本机也可执行 `powershell -NoProfile -File scripts/mediaforge.ps1 -Action Diagnose`。诊断结果通过状态列定位影响范围。
+
+### 留存
+
+在已安排的维护窗口暂停 API、图片 Worker 和 Beat 写入。单独留存同一窗口的 PostgreSQL 自定义格式归档、应用 MinIO Bucket 的对象目录和备份清单。恢复图片服务配置时用原来的 `JWT_SECRET` 解密，生产环境配置及凭证应使用原来的秘密存储流程，备份目录保存版本号、时间和对象计数。可按最近 7 份日常备份与 4 份每周备份建立留存，结合团队对数据和容量的要求调整。先确认新备份可恢复，再按策略清理历史备份。
+
+在生产 Compose 项目工作目录执行以下 Windows PowerShell 命令。将 `$bucket` 设为配置使用的 Bucket。命令写入一个新的本地备份目录。每条 Docker 命令成功后再继续。
+
+```powershell
+$bucket = 'mediaforge'
+$snapshot = New-Item -ItemType Directory -Path ("backup-" + (Get-Date -Format yyyyMMdd-HHmmss))
+$database = docker compose ps -q postgres
+$storage = docker compose ps -q minio
+docker compose stop api celery-worker celery-beat
+docker exec $database sh -ec 'pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f /tmp/mediaforge.dump'
+docker cp "${database}:/tmp/mediaforge.dump" "$($snapshot.FullName)/mediaforge.dump"
+docker exec $storage sh -ec 'archive=$(mktemp -d /tmp/mediaforge-backup.XXXXXX); mc alias set localbackup http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null; mkdir "$archive/objects"; mc mirror "localbackup/$1" "$archive/objects" >&2; printf "%s\n" "$archive"' sh $bucket
+```
+
+将上一条命令最后一行返回的容器归档目录填入 `$staged`，复制对象，并核对本地对象计数和备份哈希。采集期间出错时记录错误，把该目录标为未完成。完成确认后恢复本机的服务。
+
+```powershell
+docker cp "${storage}:${staged}/objects" "$($snapshot.FullName)/objects"
+Get-FileHash "$($snapshot.FullName)/mediaforge.dump"
+(Get-ChildItem "$($snapshot.FullName)/objects" -File -Recurse).Count
+docker compose start api celery-worker celery-beat
+```
+
+### 隔离恢复演练
+
+准备使用独立名称和端口的 PostgreSQL 及 MinIO 容器。预先创建空数据库和空 Bucket。将 `$restoreDb` 和 `$restoreStorage` 指向这两个容器，将 `$restoreBucket` 设为该隔离 Bucket。在开启队列前执行以下操作。
+
+```powershell
+docker cp "$($snapshot.FullName)/mediaforge.dump" "${restoreDb}:/tmp/mediaforge.dump"
+docker exec $restoreDb sh -ec 'pg_restore --exit-on-error --no-owner --no-privileges -U "$POSTGRES_USER" -d "$POSTGRES_DB" /tmp/mediaforge.dump'
+docker cp "$($snapshot.FullName)/objects" "${restoreStorage}:/tmp/mediaforge-restore-objects"
+docker exec $restoreStorage sh -ec 'mc alias set localrestore http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null; mc mirror /tmp/mediaforge-restore-objects "localrestore/$1"' sh $restoreBucket
+```
+
+用同一发布版本连接隔离目标，登录并抽查商品、相册、原图、任务版本和定稿 ZIP。记录记录数、文件数、耗时及缺项。索引有独立恢复周期，可先通过商品库的关键词路径检查。若有原始公共商品文件，可用 [种子导入脚本](../scripts/seed_rag.py) 重新导入索引；企业私有相册保留于数据库和应用 Bucket，索引恢复需按该企业的原始资料核对。启用队列前核对待办和中断任务，避免将备份时的待处理操作误投到生产服务。

@@ -35,12 +35,13 @@ function failureMessage(error: string | null) {
 }
 
 export function TaskFailureSummary({
-  jobId, assets, items, disabled, onUpdate,
+  jobId, assets, items, disabled, onUpdate, canRepair,
 }: {
   jobId: string
   assets: Asset[]
   items: JobItem[]
   disabled: boolean
+  canRepair: boolean
   onUpdate: (message?: string) => Promise<void>
 }) {
   const [selection, setSelection] = useState<{ ids: string[]; label: string } | null>(null)
@@ -102,7 +103,7 @@ export function TaskFailureSummary({
       await onUpdate(message)
     } catch (err) {
       setError(err instanceof Error ? err.message : '提交补生成失败')
-      if (err instanceof ApiError && err.status === 409) await onUpdate()
+      if (err instanceof ApiError && [409, 503].includes(err.status)) await onUpdate()
     } finally {
       setSubmitting(false)
     }
@@ -118,10 +119,10 @@ export function TaskFailureSummary({
           {succeeded + failed > 0 && <p className="text-sm text-muted-foreground">成功 {succeeded} · 失败 {failed}</p>}
         </div>
         <div className="flex flex-wrap items-start gap-2">
-          {(!items.length || itemFailures.some((item) => !assets.some((asset) => asset.sku_id === item.sku_id))) && (
+          {canRepair && (!items.length || itemFailures.some((item) => !assets.some((asset) => asset.sku_id === item.sku_id))) && (
             <RetryUngeneratedSkuButton jobId={jobId} disabled={disabled || submitting} legacy={!items.length} />
           )}
-          {repairable.length > 1 && (
+          {canRepair && repairable.length > 1 && (
             <Button size="sm" disabled={disabled || submitting} onClick={() =>
               openRepair(repairable.map((asset) => asset.asset_id), `补生成 ${repairable.length} 张失败图`)
             }>
@@ -144,7 +145,7 @@ export function TaskFailureSummary({
                   {href && <Button asChild variant="ghost" size="sm">
                     <a href={href} target="_blank" rel="noreferrer">查看失败图</a>
                   </Button>}
-                  {repairableIds.has(id) && <Button
+                  {canRepair && repairableIds.has(id) && <Button
                     variant="outline"
                     size="sm"
                     aria-label={`补生成 ${label}`}

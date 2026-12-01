@@ -34,18 +34,7 @@ from mediaforge.db.engine import get_engine
 from mediaforge.db.job_store import JobStore
 from mediaforge.db.redis_client import get_redis
 from mediaforge.models.tenant import Tenant, TenantPlan, TenantQuota
-from mediaforge.models.user import User
-
-
-def _dict_to_user(d: dict) -> User:
-    import uuid
-    return User(
-        user_id=uuid.UUID(d["user_id"]),
-        tenant_id=uuid.UUID(d["tenant_id"]),
-        email=d["email"],
-        display_name=d.get("display_name"),
-        status=d.get("status", "active"),
-    )
+from mediaforge.models.user import User, UserRole
 
 
 def _dict_to_tenant(d: dict) -> Tenant:
@@ -103,11 +92,17 @@ async def get_current_principal(
         if jti:
             cached = await get_cached_session(jti)
             if cached is not None:
-                user_dict, tenant_dict = cached
+                _, tenant_dict = cached
                 try:
-                    return _dict_to_user(user_dict), _dict_to_tenant(tenant_dict)
+                    tenant = _dict_to_tenant(tenant_dict)
                 except Exception as exc:
                     logger.warning("Session cache deserialisation failed, falling through to DB: {}", exc)
+                else:
+                    if str(tenant.tenant_id) == payload["tid"]:
+                        try:
+                            return await resolver.resolve_user(payload["sub"], payload["tid"]), tenant
+                        except ValueError as exc:
+                            raise HTTPException(401, detail={"code": "invalid_principal", "msg": str(exc)}) from exc
 
         # c. DB lookup (cache miss or no jti)
         try:
@@ -129,6 +124,23 @@ async def get_tenant_only(
     principal: tuple[User, Tenant] = Depends(get_current_principal),
 ) -> Tenant:
     return principal[1]
+
+
+def check_role(user: User, *roles: UserRole) -> None:
+    if user.role not in roles:
+        raise HTTPException(403, detail="当前账号的工作区角色无权执行此操作")
+
+
+async def get_admin_tenant(principal: tuple[User, Tenant] = Depends(get_current_principal)) -> Tenant:
+    user, tenant = principal
+    check_role(user, "admin")
+    return tenant
+
+
+async def get_operator_tenant(principal: tuple[User, Tenant] = Depends(get_current_principal)) -> Tenant:
+    user, tenant = principal
+    check_role(user, "admin", "operator")
+    return tenant
 
 
 async def get_current_user(

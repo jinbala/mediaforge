@@ -22,8 +22,10 @@ from mediaforge.gateway.routers import (
     batch,
     image_provider,
     models,
+    operations,
     products,
     rag,
+    task_review,
     tasks,
     tenant,
     upload,
@@ -127,6 +129,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 app.add_middleware(ObservabilityMiddleware)
 
@@ -138,8 +141,10 @@ app.include_router(auth.router)
 app.include_router(batch.router)
 app.include_router(image_provider.router)
 app.include_router(models.router)
+app.include_router(operations.router)
 app.include_router(products.router)
 app.include_router(tasks.router)
+app.include_router(task_review.router)
 app.include_router(tenant.router)
 app.include_router(upload.router)
 app.include_router(rag.router)
@@ -164,8 +169,8 @@ async def ready():
         async with get_engine().connect() as conn:
             await conn.execute(__import__("sqlalchemy").text("SELECT 1"))
         checks["db"] = "ok"
-    except Exception as exc:
-        checks["db"] = f"error: {exc}"
+    except Exception:
+        checks["db"] = "unavailable"
         ok = False
 
     # Redis
@@ -175,8 +180,8 @@ async def ready():
         r = await get_redis()
         await r.ping()
         checks["redis"] = "ok"
-    except Exception as exc:
-        checks["redis"] = f"error: {exc}"
+    except Exception:
+        checks["redis"] = "unavailable"
         ok = False
 
     from mediaforge.orchestrator.agent_graph import get_checkpointer_status

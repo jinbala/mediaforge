@@ -15,6 +15,7 @@ import {
 
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
+import { useAuth } from '@/store/auth'
 
 const nav = [
   { name: '工作台', href: '/dashboard', icon: LayoutDashboard },
@@ -33,6 +34,7 @@ type SidebarProps = {
 
 export function Sidebar({ mobileOpen, onClose }: SidebarProps) {
   const pathname = usePathname()
+  const role = useAuth((state) => state.user?.role ?? 'admin')
 
   const sidebar = (
     <div className="flex h-full w-64 flex-col border-r border-border bg-card">
@@ -47,7 +49,7 @@ export function Sidebar({ mobileOpen, onClose }: SidebarProps) {
         </Button>
       </div>
       <nav className="flex-1 space-y-1 p-3">
-        {nav.map((item) => {
+        {nav.filter((item) => (role === 'admin' || item.href !== '/settings/api-keys') && (role !== 'reviewer' || item.href !== '/batch')).map((item) => {
           const Icon = item.icon
           const active = pathname === item.href || pathname.startsWith(`${item.href}/`)
           return (

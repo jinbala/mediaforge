@@ -240,9 +240,14 @@ def _search(v):
     for term, relevance, indexed, rank, impressions, clicks in pipe_rows(v["data"], 6):
         if relevance not in {"高", "低"} or indexed not in {"是", "否", "未知"}:
             raise ValueError("相关性填高或低；索引填是、否或未知。")
-        views, visits = (number(x, count=True) for x in (impressions, clicks))
-        ctr = ratio(visits, views)
-        pos = None if rank == "未见" else positive(rank, count=True)
+        # 区分报表缺数与实测为零，也区分未查排名与已查未见。
+        views, visits = (
+            None if x == "未知" else number(x, count=True) for x in (impressions, clicks)
+        )
+        ctr = "未知（缺少曝光或点击）"
+        if views is not None and visits is not None:
+            ctr = percent(ratio(visits, views))
+        position = rank if rank in {"未知", "未见"} else int(positive(rank, count=True))
         action = (
             "不硬加无关词"
             if relevance == "低"
@@ -250,14 +255,16 @@ def _search(v):
             if indexed != "是"
             else "复核排名、首图和标题点击表现"
         )
-        rows.append((term, relevance, indexed, int(pos) if pos else "未见", percent(ctr), action))
+        rows.append((term, relevance, indexed, position, ctr, action))
     return [
         section(
             "SEO 索引与表现诊断",
             *rows,
             columns=["查询", "相关性", "索引", "名次", "CTR", "优先动作"],
         ),
-        section("可比性", ("范围", "固定设备、地区、搜索方式与日期；没有曝光的数据不能推断 CTR。")),
+        section(
+            "可比性", ("范围", "固定设备、地区、搜索方式与日期；CTR 使用同一统计期的曝光和点击。")
+        ),
     ]
 
 

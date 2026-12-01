@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Check, ChevronLeft, ChevronRight, ImageIcon, Loader2, Search } from 'lucide-react'
 
 import { api } from '@/lib/api'
@@ -24,10 +24,13 @@ import {
 } from '@/components/ui/select'
 
 export type ReferenceProduct = {
+  document_id?: string
   sku_code: string
   category: string
   description: string
   image_url: string
+  color?: string
+  gallery_image_urls?: string[]
   sales_count: number
   visibility?: 'global' | 'private'
 }
@@ -41,16 +44,45 @@ type ProductPage = {
 
 const PAGE_SIZE = 12
 
+export function referenceProductImages(product: ReferenceProduct): string[] {
+  return [...new Set([product.image_url, ...(product.gallery_image_urls ?? [])].filter(Boolean))]
+}
+
+function ReferenceThumbnails({ photos, active, onSelect }: {
+  photos: string[]
+  active?: string
+  onSelect: (image: string) => void
+}) {
+  if (photos.length < 2) return null
+  return (
+    <div className="flex gap-2 overflow-x-auto px-1 pb-1" role="group" aria-label="选择爆款参考图">
+      {photos.map((photo, index) => (
+        <button key={photo} type="button" aria-pressed={photo === active} aria-label={`使用第 ${index + 1} 张参考图`}
+          className={`size-10 shrink-0 overflow-hidden rounded border-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${photo === active ? 'border-primary' : 'border-transparent hover:border-muted-foreground'}`}
+          onClick={() => onSelect(photo)}>
+          <img src={photo} alt="" className="h-full w-full object-cover" />
+        </button>
+      ))}
+    </div>
+  )
+}
+
 export function ReferenceProductPicker({
   value,
+  documentId,
+  imageUrl,
   onSelect,
   compact = false,
   purpose = 'reference',
+  onSelectMany,
 }: {
   value: string
-  onSelect: (product: ReferenceProduct) => void
+  documentId?: string
+  imageUrl?: string | null
+  onSelect: (product: ReferenceProduct, imageUrl?: string) => void
   compact?: boolean
   purpose?: 'reference' | 'source'
+  onSelectMany?: (products: ReferenceProduct[]) => void
 }) {
   const [open, setOpen] = useState(false)
   const [queryInput, setQueryInput] = useState('')
@@ -66,6 +98,9 @@ export function ReferenceProductPicker({
   const [error, setError] = useState<string | null>(null)
   const [selectedProduct, setSelectedProduct] = useState<ReferenceProduct | null>(null)
   const [pendingProduct, setPendingProduct] = useState<ReferenceProduct | null>(null)
+  const [pendingImage, setPendingImage] = useState<string>()
+  const [pendingProducts, setPendingProducts] = useState<Record<string, ReferenceProduct>>({})
+  const opener = useRef<HTMLButtonElement | null>(null)
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -76,8 +111,15 @@ export function ReferenceProductPicker({
   }, [queryInput])
 
   useEffect(() => {
-    if (!value) setSelectedProduct(null)
-  }, [value])
+    const controller = new AbortController()
+    if (documentId || value) {
+      const params = new URLSearchParams(documentId ? { document_id: documentId } : { sku_code: value })
+      api.get<ReferenceProduct>(`/v1/products/lookup?${params}`, { signal: controller.signal })
+        .then((product) => { if (!controller.signal.aborted) setSelectedProduct(product) })
+        .catch(() => { if (!controller.signal.aborted) setSelectedProduct(null) })
+    }
+    return () => controller.abort()
+  }, [documentId, value])
 
   useEffect(() => {
     if (!open) return
@@ -103,8 +145,6 @@ export function ReferenceProductPicker({
       .then((data) => {
         setProducts(data.products)
         setTotal(data.total)
-        const current = data.products.find((product) => product.sku_code === value)
-        if (current && !selectedProduct) setSelectedProduct(current)
       })
       .catch((err) => {
         setProducts([])
@@ -112,60 +152,93 @@ export function ReferenceProductPicker({
         setError(err instanceof Error ? err.message : '加载爆款商品失败')
       })
       .finally(() => setLoading(false))
-  }, [open, query, scope, category, sort, page, value, selectedProduct])
+  }, [open, query, scope, category, sort, page])
 
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE))
+  const selected = selectedProduct && (documentId ? selectedProduct.document_id === documentId : selectedProduct.sku_code === value) ? selectedProduct : null
+  const chooseReferenceImage = purpose === 'reference' && !onSelectMany
+  const selectedPhotos = chooseReferenceImage && selected ? referenceProductImages(selected) : []
+  const selectedImage = imageUrl && selectedPhotos.includes(imageUrl) ? imageUrl : selectedPhotos[0]
+  const pendingPhotos = chooseReferenceImage && pendingProduct ? referenceProductImages(pendingProduct) : []
+  const pendingImageUrl = pendingImage && pendingPhotos.includes(pendingImage) ? pendingImage : pendingPhotos[0]
 
-  const openPicker = () => {
-    setPendingProduct(selectedProduct)
+  const openPicker = (event: React.MouseEvent<HTMLButtonElement>) => {
+    opener.current = event.currentTarget
+    setPendingProduct(selected)
+    setPendingImage(selectedImage)
+    setPendingProducts({})
     setPage(1)
     setOpen(true)
   }
 
   const confirm = () => {
+    if (onSelectMany) {
+      onSelectMany(Object.values(pendingProducts))
+      setOpen(false)
+      return
+    }
     if (!pendingProduct) return
     setSelectedProduct(pendingProduct)
-    onSelect(pendingProduct)
+    if (chooseReferenceImage) onSelect(pendingProduct, pendingImageUrl)
+    else onSelect(pendingProduct)
     setOpen(false)
+  }
+
+  const toggleProduct = (product: ReferenceProduct) => {
+    const id = product.document_id || product.sku_code
+    if (!onSelectMany) {
+      if (id !== (pendingProduct?.document_id || pendingProduct?.sku_code)) setPendingImage(undefined)
+      setPendingProduct(product)
+      return
+    }
+    setPendingProducts((current) => {
+      const next = { ...current }
+      if (Object.hasOwn(next, id)) delete next[id]
+      else next[id] = product
+      return next
+    })
   }
 
   return (
     <>
-      {selectedProduct ? (
-        <div className={`flex items-center rounded-md border border-primary/40 bg-primary/5 ${compact ? 'gap-2 p-2' : 'gap-3 p-3'}`}>
-          <img
-            src={selectedProduct.image_url}
-            alt={selectedProduct.sku_code}
-            className={`${compact ? 'h-11 w-11' : 'h-16 w-16'} rounded-md border object-cover`}
-          />
-          <div className="min-w-0 flex-1">
-            <p className="font-mono text-sm font-medium">{selectedProduct.sku_code}</p>
-            <p className="truncate text-xs text-muted-foreground">
-              {selectedProduct.description || selectedProduct.category}
-            </p>
-            <p className={`mt-1 text-xs text-muted-foreground ${compact ? 'hidden' : ''}`}>
-              销量 {selectedProduct.sales_count.toLocaleString()}
-            </p>
+      {selected ? (
+        <div className={`min-w-0 space-y-2 rounded-md border border-primary/40 bg-primary/5 ${compact ? 'p-2' : 'p-3'}`}>
+          <div className={`flex items-center ${compact ? 'gap-2' : 'gap-3'}`}>
+            <img
+              src={selectedImage ?? selected.image_url}
+              alt={selected.sku_code}
+              className={`${compact ? 'h-11 w-11' : 'h-16 w-16'} rounded-md border object-cover`}
+            />
+            <div className="min-w-0 flex-1">
+              <p className="font-mono text-sm font-medium">{selected.sku_code}</p>
+              <p className="truncate text-xs text-muted-foreground">
+                {selected.description || selected.category}
+              </p>
+              <p className={`mt-1 text-xs text-muted-foreground ${compact ? 'hidden' : ''}`}>
+                销量 {selected.sales_count.toLocaleString()}
+              </p>
+            </div>
+            <Button type="button" variant="outline" size="sm" onClick={openPicker}>更换</Button>
           </div>
-          <Button type="button" variant="outline" size="sm" onClick={openPicker}>更换</Button>
+          <ReferenceThumbnails photos={selectedPhotos} active={selectedImage} onSelect={(image) => onSelect(selected, image)} />
         </div>
       ) : (
         <Button type="button" variant="outline" className="w-full" onClick={openPicker}>
           <Search className="mr-2 h-4 w-4" />
           {value
             ? `重新选择商品（当前 ${value}）`
-            : purpose === 'source' ? '从商品库选择' : '选择爆款商品'}
+            : onSelectMany ? '从商品库批量加入' : purpose === 'source' ? '从商品库选择' : '选择爆款商品'}
         </Button>
       )}
 
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="flex max-h-[88vh] max-w-5xl flex-col overflow-hidden">
+        <DialogContent className="flex max-h-[88dvh] max-w-5xl flex-col overflow-y-auto" onCloseAutoFocus={(event) => { event.preventDefault(); opener.current?.focus() }}>
           <DialogHeader>
             <DialogTitle>{purpose === 'source' ? '选择要处理的商品' : '选择爆款参考'}</DialogTitle>
             <DialogDescription>
-              {purpose === 'source'
-                ? '助手会把商品编码、类目、描述和图片作为本次对话的商品上下文。'
-                : '参考图用于学习构图、灯光和场景，不会替换当前商品主体。'}
+              {onSelectMany ? '可跨页选择商品。确认后每件商品各建立一条待生成草稿。' : purpose === 'source'
+                ? '将商品编码、类目、描述和图片带入当前流程。'
+                : '参考图用于学习构图、灯光和场景。'}
             </DialogDescription>
           </DialogHeader>
 
@@ -203,7 +276,7 @@ export function ReferenceProductPicker({
             </Select>
           </div>
 
-          <div className="min-h-[320px] flex-1 overflow-y-auto rounded-md border bg-muted/10 p-3">
+          <div className="min-h-32 flex-1 overflow-y-auto rounded-md border bg-muted/10 p-3">
             {loading ? (
               <div className="flex h-72 items-center justify-center gap-2 text-sm text-muted-foreground">
                 <Loader2 className="h-5 w-5 animate-spin" />加载商品中
@@ -218,17 +291,20 @@ export function ReferenceProductPicker({
             ) : (
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                 {products.map((product) => {
-                  const selected = pendingProduct?.sku_code === product.sku_code
+                  const id = product.document_id || product.sku_code
+                  const selected = onSelectMany ? Object.hasOwn(pendingProducts, id) : (pendingProduct?.document_id || pendingProduct?.sku_code) === id
+                  const image = (selected ? pendingImageUrl : undefined) ?? product.image_url
                   return (
                     <button
-                      key={product.sku_code}
+                      key={id}
                       type="button"
-                      onClick={() => setPendingProduct(product)}
+                      aria-pressed={selected}
+                      onClick={() => toggleProduct(product)}
                       className={`group overflow-hidden rounded-md border bg-card text-left transition-all hover:border-primary/60 ${selected ? 'border-primary ring-2 ring-primary/20' : ''}`}
                     >
                       <div className="relative aspect-[4/3] overflow-hidden bg-muted">
-                        {product.image_url ? (
-                          <img src={product.image_url} alt="" className="h-full w-full object-cover transition-transform group-hover:scale-[1.03]" />
+                        {image ? (
+                          <img src={image} alt="" className="h-full w-full object-cover transition-transform group-hover:scale-[1.03]" />
                         ) : (
                           <div className="flex h-full items-center justify-center"><ImageIcon className="h-6 w-6 text-muted-foreground" /></div>
                         )}
@@ -253,6 +329,11 @@ export function ReferenceProductPicker({
             )}
           </div>
 
+          {pendingPhotos.length > 1 && <div className="min-w-0 space-y-1">
+            <p className="text-xs text-muted-foreground">选择 {pendingProduct?.sku_code} 的参考图片</p>
+            <ReferenceThumbnails photos={pendingPhotos} active={pendingImageUrl} onSelect={setPendingImage} />
+          </div>}
+
           <div className="flex items-center justify-between text-sm">
             <span className="text-muted-foreground">共 {total} 个商品</span>
             <div className="flex items-center gap-2">
@@ -268,7 +349,7 @@ export function ReferenceProductPicker({
 
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => setOpen(false)}>取消</Button>
-            <Button type="button" disabled={!pendingProduct} onClick={confirm}>使用这个爆款</Button>
+            <Button type="button" disabled={onSelectMany ? !Object.keys(pendingProducts).length : !pendingProduct} onClick={confirm}>{onSelectMany ? `加入 ${Object.keys(pendingProducts).length} 款` : purpose === 'source' ? '使用这个商品' : '使用这个爆款'}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

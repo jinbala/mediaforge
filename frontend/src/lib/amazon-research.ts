@@ -1,5 +1,5 @@
 import type { CategoryAnalysis, CategoryInputs } from './amazon-category'
-import type { ProductCosts, ProductDepth } from './amazon-product'
+import type { AuthorizedProductReview, ProductCosts, ProductDepth } from './amazon-product'
 import type { AmazonResearchContext } from './amazon-research-common'
 
 export type ResearchMode = 'product' | 'bestsellers' | 'store'
@@ -57,9 +57,20 @@ export type AmazonReport = {
   warnings: string[]
 }
 
-export const AMAZON_BRIEF_KEY = 'mediaforge:amazon-image-brief'
 export const AMAZON_BRIEF_PARAM = 'amazonBrief'
 export const AMAZON_BRIEF_LIMIT = 2000
+
+export type ResearchImageBrief = {
+  id: string
+  run_id: string
+  source: string
+  version: number
+  source_attempt: number
+  target_sku: string
+  brief: string
+  image_references: import('@/types/job').AmazonImageReferences
+  created_at: string
+}
 
 const AMAZON_HISTORY_LIMIT = 20
 
@@ -448,7 +459,7 @@ export type AmazonStoreGrowth = {
 
 export type AmazonRun = AmazonRunSummary & {
   error: string | null
-  inputs: { source: string; keyword: string; review_samples: string; site?: 'US'; category?: CategoryInputs | null; product_costs?: ProductCosts | null; context?: AmazonResearchContext | null; supplemental_notes?: string }
+  inputs: { source: string; keyword: string; review_samples: string; authorized_reviews?: AuthorizedProductReview[]; site?: 'US'; category?: CategoryInputs | null; product_costs?: ProductCosts | null; context?: AmazonResearchContext | null; supplemental_notes?: string }
   report: AmazonReport | null
   snapshot: {
     version: number

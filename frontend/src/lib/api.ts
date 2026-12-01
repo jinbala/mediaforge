@@ -238,9 +238,37 @@ async function requestFormData<T>(
   }
 }
 
+export type ProductImportBatch = { id: string; created_at: string }
+export type ProductImportBatchDetail = ProductImportBatch & {
+  has_next: boolean
+  rows: {
+    sku: string
+    row_number: number
+    status: string
+    issue: string | null
+    saved_images: number
+    updated_at: string
+  }[]
+}
+
 export type ProductImportPreview = {
-  rows: { product_id: string; image_ref: string; has_image_url: boolean; image_name: string }[]
+  rows: {
+    row_number: number
+    product_id: string
+    image_ref: string
+    has_image_url: boolean
+    image_name: string
+    existing: boolean
+    overwrite?: {
+      fields: { field: string; previous: string | null; replacement: string | null }[]
+      existing_cover: boolean
+      existing_gallery_count: number
+    } | null
+  }[]
   skipped: number
+  issues: { row_number: number; product_id: string; reason: string }[]
+  total: number
+  upload_limit: number
 }
 
 export type ProductLinkPreview = {
@@ -254,11 +282,17 @@ export const api = {
   get: <T>(path: string, options?: Pick<ApiRequestOptions, 'signal'>) => requestJson<T>(path, { ...options, method: 'GET' }),
   getFile: (path: string, signal?: AbortSignal) =>
     request(path, { method: 'GET', signal }, (response) => response.blob()),
-  post: <T>(path: string, body: unknown, options?: { timeoutMs?: number }) =>
+  download: (path: string, body: unknown) =>
+    request(path, { method: 'POST', body: JSON.stringify(body), timeoutMs: 120000 }, async (response) => ({
+      blob: await response.blob(),
+      fileName: /filename="([^"]+)"/.exec(response.headers.get('Content-Disposition') ?? '')?.[1],
+    })),
+  post: <T>(path: string, body: unknown, options?: Pick<ApiRequestOptions, 'timeoutMs' | 'headers'>) =>
     requestJson<T>(path, { method: 'POST', body: JSON.stringify(body), ...options }),
   put: <T>(path: string, body: unknown) =>
     requestJson<T>(path, { method: 'PUT', body: JSON.stringify(body) }),
-  delete: <T>(path: string) => requestJson<T>(path, { method: 'DELETE' }),
+  delete: <T>(path: string, body?: unknown) =>
+    requestJson<T>(path, { method: 'DELETE', body: body === undefined ? undefined : JSON.stringify(body) }),
   upload: (file: File) => {
     const formData = new FormData()
     formData.append('file', file)
@@ -275,17 +309,43 @@ export const api = {
     requestJson<ProductLinkPreview>('/v1/rag/ingest/link/preview', {
       method: 'POST', body: JSON.stringify({ text }), signal,
     }),
-  ingestProducts: (catalog: File, images: Map<File, string>, assignments: Record<string, string | string[]>) => {
+  previewAmazonImport: (url: string, signal: AbortSignal) =>
+    requestJson<{
+      title: string; url: string; notice: string | null
+      products: { asin: string; title: string; url: string; rank: number | null; image_url: string | null }[]
+    }>('/v1/rag/ingest/amazon/preview', { method: 'POST', body: JSON.stringify({ url }), signal, timeoutMs: 55000 }),
+  previewAmazonImportGallery: (url: string, signal: AbortSignal) =>
+    requestJson<{ asin: string; images: string[] }>('/v1/rag/ingest/amazon/gallery', {
+      method: 'POST', body: JSON.stringify({ url }), signal,
+    }),
+  ingestAmazonProducts: (products: { asin: string; title: string; images: string[] }[]) =>
+    requestJson<{ accepted: number; batch_id: string }>('/v1/rag/ingest/amazon', {
+      method: 'POST', body: JSON.stringify({ products }),
+    }),
+  ingestProducts: (catalog: File, images: Map<File, string>, assignments: Record<string, string | string[]>, options?: { onlyValid: boolean; includedSkus: string[] }) => {
     const formData = new FormData()
     formData.append('file', catalog)
+    formData.append('track_import', 'true')
     for (const [image, name] of images) formData.append('images', image, name)
     formData.append('image_assignments', JSON.stringify(assignments))
-    return requestFormData<{ accepted: number; message: string }>(
+    if (options) {
+      formData.append('only_valid', String(options.onlyValid))
+      formData.append('included_skus', JSON.stringify(options.includedSkus))
+    }
+    return requestFormData<{ accepted: number; message: string; batch_id?: string }>(
       '/v1/rag/ingest',
       formData,
       120000,
     )
   },
+  productImportBatches: (offset = 0) =>
+    requestJson<ProductImportBatch[]>(`/v1/rag/imports?offset=${offset}`),
+  productImportBatch: (id: string, offset = 0) =>
+    requestJson<ProductImportBatchDetail>(`/v1/rag/imports/${encodeURIComponent(id)}?offset=${offset}`),
+  retryProductImportRow: (id: string, sku: string) =>
+    requestJson<{ status: string }>(`/v1/rag/imports/${encodeURIComponent(id)}/retry`, {
+      method: 'POST', body: JSON.stringify({ sku }),
+    }),
   ragStatus: () =>
     requestJson<{ status: string; count: number; backend: string }>('/v1/rag/status'),
   streamSse: (

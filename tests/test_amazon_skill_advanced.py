@@ -158,6 +158,34 @@ def test_catalog_and_scope():
     assert set(ADVANCED_HANDLERS) == set(ADVANCED) - {"REQ-095"}
 
 
+async def test_search_optimization_keeps_missing_and_observed_values_separate():
+    req = "REQ-084"
+    data = (
+        "wide leg pants|高|未知|未知|未知|未知\n"
+        "linen pants|高|是|未见|100|0\n"
+        "work trousers|高|是|12|0|0\n"
+        "office pants|高|是|3|未知|2"
+    )
+    limiter.reset()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test.local"
+    ) as client:
+        response = await client.post(
+            f"/api/v1/research/amazon/skills/{req}",
+            headers={"X-Api-Key": "test-api-key-starter"},
+            json=payload(req, {"data": data}).model_dump(),
+        )
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert [row[2:5] for row in report["sections"][0]["rows"]] == [
+        ["未知", "未知", "未知（缺少曝光或点击）"],
+        ["是", "未见", "0.00%"],
+        ["是", "12", "未知（分母为零）"],
+        ["是", "3", "未知（缺少曝光或点击）"],
+    ]
+    assert report["confirmed_inputs"]["data"] == data
+
+
 @pytest.mark.parametrize(
     ("index", "values"),
     [
@@ -175,6 +203,8 @@ def test_catalog_and_scope():
             },
         ),
         (82, {"delivered": "8", "requested": "9", "issues": "尺寸"}),
+        (84, {"data": "linen|高|是|未知|1|2"}),
+        (84, {"data": "linen|高|是|未知|未知|-1"}),
         (86, {"data": f"首页|{ASIN}|2|3|20|成熟\n新品|{ASIN}|3|4|20|成熟"}),
         (92, {"theme": "颜色", "same": "待核对", "data": f"{ASIN}|{ASIN}|蓝|S"}),
     ],

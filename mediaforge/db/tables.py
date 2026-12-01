@@ -14,6 +14,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    UniqueConstraint,
     text,
 )
 from sqlalchemy.dialects.postgresql import UUID
@@ -67,6 +68,7 @@ class TenantImageProviderTable(Base):
     model_alias = Column(String(20), nullable=False)
     model_id = Column(String(200), nullable=False)
     encrypted_api_key = Column(Text, nullable=False)
+    effective_at = Column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         Index("idx_tenant_image_providers_tenant", "tenant_id"),
@@ -90,6 +92,7 @@ class UserTable(Base):
     display_name = Column(String(100), nullable=True)
     email_verified_at = Column(DateTime(timezone=True), nullable=True)
     status = Column(String(20), nullable=False, default="active")
+    role = Column(String(20), nullable=False, default="admin", server_default="admin")
     failed_login_attempts = Column(Integer, nullable=False, default=0)
     locked_until = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=now_utc)
@@ -149,6 +152,7 @@ class JobTable(Base):
     source = Column(String(20), nullable=False, default="batch")
     idempotency_key = Column(String(128), nullable=True)
     status = Column(Enum(JobStatus), nullable=False, default=JobStatus.pending)
+    control_state = Column(String(16), nullable=False, server_default="active")
     total_skus = Column(Integer, nullable=False)
     done_skus = Column(Integer, nullable=False, default=0)
     input_data = Column(JSON, nullable=False)
@@ -211,12 +215,26 @@ class AssetTable(Base):
     )
 
 
+class AssetReviewTable(Base):
+    __tablename__ = "asset_reviews"
+
+    asset_id = Column(UUID(as_uuid=True), ForeignKey("assets.asset_id", ondelete="CASCADE"), primary_key=True)
+    decision = Column(String(20), nullable=False)
+    reasons = Column(JSON, nullable=False, default=list)
+    note = Column(Text, nullable=False, default="")
+    final = Column(Boolean, nullable=False, default=False)
+    reviewer_id = Column(UUID(as_uuid=True), nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=now_utc)
+
+
 class ProductTable(Base):
     __tablename__ = "products"
 
     document_id = Column(String(160), primary_key=True)
     tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.tenant_id"), nullable=True)
     sku_code = Column(String(64), nullable=False)
+    display_title = Column(String(160), nullable=True)
+    product_note = Column(String(500), nullable=True)
     visibility = Column(String(16), nullable=False)
     source_type = Column(String(32), nullable=False)
     category = Column(String(64), nullable=False, default="")
@@ -334,3 +352,96 @@ class AmazonResearchRunTable(Base):
         Index("uq_amazon_run_active", "tenant_id", "user_id", "active_key", unique=True),
         Index("uq_amazon_run_submission", "tenant_id", "user_id", "submission_id", unique=True),
     )
+
+
+class ResearchImageBriefTable(Base):
+    __tablename__ = "research_image_briefs"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    run_id = Column(UUID(as_uuid=True), ForeignKey("amazon_research_runs.id", ondelete="CASCADE"), nullable=False)
+    version = Column(Integer, nullable=False)
+    source_attempt = Column(Integer, nullable=False)
+    source = Column(Text, nullable=False)
+    target_sku = Column(String(255), nullable=False)
+    brief = Column(Text, nullable=False)
+    image_references = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=now_utc)
+
+    __table_args__ = (Index("uq_research_image_brief_version", "run_id", "version", unique=True),)
+
+
+class ResearchWorkspaceEntryTable(Base):
+    __tablename__ = "research_workspace_entries"
+
+    tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.tenant_id", ondelete="CASCADE"), primary_key=True)
+    user_id = Column(UUID(as_uuid=True), primary_key=True)
+    kind = Column(String(20), primary_key=True)
+    key = Column(String(180), primary_key=True)
+    data = Column(JSON, nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=now_utc)
+
+    __table_args__ = (Index("ix_research_workspace_recent", "tenant_id", "user_id", "kind", "updated_at"),)
+
+
+class ProductImportBatchTable(Base):
+    __tablename__ = "product_import_batches"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.tenant_id", ondelete="CASCADE"), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=now_utc)
+
+    __table_args__ = (Index("ix_product_import_tenant_created", "tenant_id", "created_at"),)
+
+
+class ProductImportRowTable(Base):
+    __tablename__ = "product_import_rows"
+
+    batch_id = Column(UUID(as_uuid=True), ForeignKey("product_import_batches.id", ondelete="CASCADE"), primary_key=True)
+    sku = Column(String(255), primary_key=True)
+    row_number = Column(Integer, nullable=False)
+    inputs = Column(JSON, nullable=False)
+    stored_images = Column(JSON, nullable=False)
+    status = Column(String(24), nullable=False)
+    issue = Column(Text, nullable=True)
+    lease_token = Column(UUID(as_uuid=True), nullable=True)
+    lease_until = Column(DateTime(timezone=True), nullable=True)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=now_utc)
+
+    __table_args__ = (Index("ix_product_import_row_status", "status", "lease_until"),)
+
+
+class AmazonMonitorTable(Base):
+    __tablename__ = "amazon_monitors"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id = Column(
+        UUID(as_uuid=True), ForeignKey("tenants.tenant_id", ondelete="CASCADE"), nullable=False,
+    )
+    user_id = Column(
+        UUID(as_uuid=True), ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False,
+    )
+    asin = Column(String(10), nullable=False)
+    keyword = Column(String(100), nullable=False)
+    keyword_key = Column(String(300), nullable=False)
+    thresholds = Column(JSON, nullable=False, default=dict, server_default="{}")
+    enabled = Column(Boolean, nullable=False)
+    next_at = Column(DateTime(timezone=True), nullable=False)
+    lease_token = Column(UUID(as_uuid=True))
+    lease_until = Column(DateTime(timezone=True))
+
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id", "user_id", "asin", "keyword_key", name="uq_amazon_monitor_target",
+        ),
+        Index("ix_amazon_monitor_due", "enabled", "next_at"),
+    )
+
+
+class AmazonMonitorSampleTable(Base):
+    __tablename__ = "amazon_monitor_samples"
+
+    monitor_id = Column(
+        UUID(as_uuid=True), ForeignKey("amazon_monitors.id", ondelete="CASCADE"), primary_key=True,
+    )
+    scheduled_at = Column(DateTime(timezone=True), primary_key=True)
+    observation = Column(JSON, nullable=False)

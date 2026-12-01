@@ -71,9 +71,11 @@ export function RetryUngeneratedSkuButton({ jobId, disabled, legacy = false }: {
 export function JobTable({
   jobs,
   onDelete,
+  search = '',
 }: {
   jobs: Job[]
   onDelete?: (jobId: string) => Promise<void> | void
+  search?: string
 }) {
   const [deletingId, setDeletingId] = useState<string | null>(null)
 
@@ -107,10 +109,10 @@ export function JobTable({
           const { status } = job
           const canDelete = TERMINAL.has(status)
           const hasFailures = status === 'failed' || status === 'partial_fail'
-          const detailHref = `/tasks?jobId=${job.job_id}`
+          const detailHref = `/tasks?jobId=${job.job_id}${search ? `&${search}` : ''}`
           const statusBadge = (
             <Badge variant={STATUS_VARIANTS[status] ?? 'secondary'}>
-              {STATUS_LABELS[status] ?? status}
+              {job.control_state === 'paused' ? '排队项已暂停' : job.control_state === 'cancelled' ? '排队项已取消' : STATUS_LABELS[status] ?? status}
             </Badge>
           )
           const platforms = job.platforms?.map((platform) => (

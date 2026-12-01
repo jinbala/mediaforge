@@ -1,10 +1,14 @@
 import asyncio
 import base64
 from dataclasses import dataclass
+from io import BytesIO
+from pathlib import Path
 from typing import Literal, TypeVar
 
 import httpx
+from botocore.exceptions import BotoCoreError, ClientError
 from loguru import logger
+from PIL import Image
 from pydantic import SecretStr
 
 from mediaforge.config import get_settings
@@ -15,6 +19,23 @@ StructuredResult = TypeVar("StructuredResult")
 MAX_RETRIES = 3
 RETRY_BACKOFF = 2.0
 RETRYABLE_STATUS = {502, 503, 504, 429}
+IMAGE_QUALITY_BY_SIZE = {"1K": "low", "2K": "medium", "4K": "high"}
+
+
+def image_size_parameter(api_format: str, model_id: str) -> Literal["quality", "resolution"]:
+    return "quality" if api_format == "openai" or model_id == "openai/gpt-image-2" else "resolution"
+
+
+def openai_image_geometry(aspect_ratio: str) -> tuple[int, int, str, bool]:
+    width, height = (int(part) for part in aspect_ratio.split(":"))
+    provider_width, provider_height = min(width, 3 * height), min(height, 3 * width)
+    scale = 1024 / min(provider_width, provider_height)
+    size = f"{round(provider_width * scale / 16) * 16}x{round(provider_height * scale / 16) * 16}"
+    return width, height, size, (provider_width, provider_height) != (width, height)
+
+
+class ImageSourceError(ValueError):
+    """An image could not be retrieved or decoded before generation."""
 
 
 def _safe_payload_summary(payload: dict) -> str:
@@ -330,42 +351,58 @@ class OpenRouterClient:
         return parsed
 
     @staticmethod
-    async def _encode_image(image_path: str | bytes, max_px: int = 1024) -> str:
-        """Read a local or HTTP(S) image, resize it, and return base64 JPEG."""
-        import io
-
-        from PIL import Image as _Image
-
+    async def _read_image(image_path: str | bytes) -> bytes:
         if isinstance(image_path, bytes):
-            source = io.BytesIO(image_path)
-        elif image_path.startswith("/api/v1/files/"):
+            return image_path
+        if image_path.startswith("/api/v1/files/"):
             from mediaforge.storage import get_storage
 
             object_key = image_path.removeprefix("/api/v1/files/")
             data = await get_storage().get_internal(object_key)
             if data is None:
                 raise FileNotFoundError(f"MinIO object not found: {object_key}")
-            source = io.BytesIO(data)
-        elif image_path.startswith(("http://", "https://")):
+            return data
+        if image_path.startswith(("http://", "https://")):
             async with httpx.AsyncClient(timeout=60.0, trust_env=False) as client:
                 response = await client.get(image_path, follow_redirects=True)
             response.raise_for_status()
-            source = io.BytesIO(response.content)
-        else:
-            source = image_path
+            return response.content
+        return await asyncio.to_thread(Path(image_path).read_bytes)
 
-        def _resize(source, max_px: int) -> bytes:
-            with _Image.open(source) as img:
+    @staticmethod
+    async def load_image_source(image_path: str) -> bytes:
+        """Read and verify that the original bytes can be decoded."""
+        def decode(data: bytes) -> None:
+            with Image.open(BytesIO(data)) as image:
+                image.load()
+
+        try:
+            data = await OpenRouterClient._read_image(image_path)
+            await asyncio.to_thread(decode, data)
+            return data
+        except (
+            OSError, ValueError, SyntaxError, httpx.HTTPError, httpx.InvalidURL, BotoCoreError, ClientError,
+            Image.DecompressionBombError,
+        ) as exc:
+            raise ImageSourceError("无法读取图片") from exc
+
+    @staticmethod
+    async def _encode_image(image_path: str | bytes, max_px: int = 1024) -> str:
+        """Read a local or HTTP(S) image, resize it, and return base64 JPEG."""
+        data = await OpenRouterClient._read_image(image_path)
+
+        def _resize() -> bytes:
+            with Image.open(BytesIO(data)) as img:
                 img = img.convert("RGB")
                 w, h = img.size
                 if max(w, h) > max_px:
                     ratio = max_px / max(w, h)
-                    img = img.resize((int(w * ratio), int(h * ratio)), _Image.LANCZOS)
-                buf = io.BytesIO()
+                    img = img.resize((max(1, int(w * ratio)), max(1, int(h * ratio))), Image.LANCZOS)
+                buf = BytesIO()
                 img.save(buf, format="JPEG", quality=85)
                 return buf.getvalue()
 
-        raw = await asyncio.to_thread(_resize, source, max_px)
+        raw = await asyncio.to_thread(_resize)
         return base64.b64encode(raw).decode("utf-8")
 
     async def _image_payload(
@@ -374,8 +411,9 @@ class OpenRouterClient:
         model: Literal["pro", "fast", "base"],
         size: str = "2K",
         aspect_ratio: str = "1:1",
-        product_image_path: str | None = None,
+        product_image_path: str | bytes | None = None,
         ref_image_path: str | bytes | None = None,
+        additional_product_images: tuple[tuple[str, str | bytes], ...] = (),
     ) -> dict:
         full_model = self.model_name(model)
         provider = self.image_provider if self.image_provider and model == self.image_provider.model_alias else None
@@ -396,7 +434,15 @@ class OpenRouterClient:
                     "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
                 }
             )
-        # Image 2: style reference photo (if provided)
+        for role, path in additional_product_images:
+            reference_number = len(references) + 1
+            reference_notes.append(
+                f"Reference Image {reference_number} is a supplemental {role} photograph of the "
+                "same product. Use it to verify visible construction and details. Keep the "
+                "viewpoint directed by the primary source photograph."
+            )
+            b64 = await self._encode_image(path, max_px=1024)
+            references.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
         if ref_image_path:
             reference_number = len(references) + 1
             reference_notes.append(
@@ -420,10 +466,8 @@ class OpenRouterClient:
         }
         if references:
             payload["input_references"] = references
-        if api_format == "openai" or full_model == "openai/gpt-image-2":
-            payload["quality"] = {"1K": "low", "2K": "medium", "4K": "high"}.get(
-                size, "medium"
-            )
+        if image_size_parameter(api_format, full_model) == "quality":
+            payload["quality"] = IMAGE_QUALITY_BY_SIZE.get(size, "medium")
         else:
             payload["resolution"] = size
         return payload
@@ -439,14 +483,16 @@ class OpenRouterClient:
         model: Literal["pro", "fast", "base"] = "pro",
         size: str = "2K",
         aspect_ratio: str = "1:1",
-        product_image_path: str | None = None,
+        product_image_path: str | bytes | None = None,
         ref_image_path: str | bytes | None = None,
+        additional_product_images: tuple[tuple[str, str | bytes], ...] = (),
     ) -> bytes:
         full_model = get_image_models()[model]
         sem = _get_image_semaphores()[full_model]
         async with sem:
             payload = await self._image_payload(
-                prompt, model, size, aspect_ratio, product_image_path, ref_image_path
+                prompt, model, size, aspect_ratio, product_image_path, ref_image_path,
+                additional_product_images,
             )
             if self.image_provider and self.image_provider.model_alias == model:
                 return await self._request_custom_image(self.image_provider, payload)
@@ -494,10 +540,7 @@ class OpenRouterClient:
         if headers is None:
             headers = self._headers()
             del headers["Content-Type"]
-        width, height = (int(part) for part in payload["aspect_ratio"].split(":"))
-        provider_width, provider_height = min(width, 3 * height), min(height, 3 * width)
-        needs_crop = (provider_width, provider_height) != (width, height)
-        scale = 1024 / min(provider_width, provider_height)
+        width, height, size, needs_crop = openai_image_geometry(payload["aspect_ratio"])
         prompt = payload["prompt"]
         if needs_crop:
             axis = "height" if width > height else "width"
@@ -506,7 +549,7 @@ class OpenRouterClient:
             "model": payload["model"],
             "prompt": prompt,
             "n": payload["n"],
-            "size": f"{round(provider_width * scale / 16) * 16}x{round(provider_height * scale / 16) * 16}",
+            "size": size,
             "quality": payload["quality"],
         }
         references = payload.get("input_references", [])

@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from loguru import logger
+from sqlalchemy import select
 
 from mediaforge.auth.cookies import clear_auth_cookies, set_auth_cookies
 from mediaforge.auth.jwt import (
@@ -31,14 +32,15 @@ from mediaforge.auth.session_cache import (
 )
 from mediaforge.config import get_settings
 from mediaforge.db.audit_store import audit
-from mediaforge.db.engine import get_engine
+from mediaforge.db.engine import get_engine, get_session
 from mediaforge.db.refresh_token_store import RefreshTokenStore
+from mediaforge.db.tables import AuditLogTable, TenantTable, UserTable
 from mediaforge.db.tenant_store import TenantStore
 from mediaforge.db.user_store import UserStore
-from mediaforge.gateway.dependencies import get_current_principal
+from mediaforge.gateway.dependencies import check_role, get_current_principal
 from mediaforge.gateway.middleware.csrf import generate_csrf_token
 from mediaforge.gateway.middleware.rate_limit import limiter
-from mediaforge.models.user import User, UserLoginRequest, UserPublic, UserSignupRequest
+from mediaforge.models.user import User, UserLoginRequest, UserPublic, UserRoleUpdate, UserSignupRequest
 
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
@@ -51,7 +53,40 @@ def _user_public(user: User) -> UserPublic:
         email=user.email,
         display_name=user.display_name,
         status=user.status,
+        role=user.role,
     )
+
+
+@router.get("/workspace-users", response_model=list[UserPublic])
+async def list_workspace_users(principal=Depends(get_current_principal)):
+    user, tenant = principal
+    check_role(user, "admin")
+    async with get_session() as session:
+        rows = await session.scalars(select(UserTable).where(UserTable.tenant_id == tenant.tenant_id).order_by(UserTable.email))
+        return [UserPublic.model_validate(row, from_attributes=True) for row in rows]
+
+
+@router.put("/workspace-users/{user_id}/role", response_model=UserPublic)
+async def change_workspace_role(user_id: uuid.UUID, body: UserRoleUpdate, principal=Depends(get_current_principal)):
+    user, tenant = principal
+    check_role(user, "admin")
+    if user_id == user.user_id:
+        raise HTTPException(409, "管理员不能修改自己的角色")
+    async with get_session() as session:
+        await session.scalar(select(TenantTable.tenant_id).where(TenantTable.tenant_id == tenant.tenant_id).with_for_update())
+        actor = await session.get(UserTable, user.user_id)
+        if actor is None or actor.role != "admin" or actor.status != "active":
+            raise HTTPException(403, "当前账号已失去管理员权限")
+        target = await session.scalar(select(UserTable).where(UserTable.user_id == user_id, UserTable.tenant_id == tenant.tenant_id))
+        if target is None:
+            raise HTTPException(404, "找不到工作区账号")
+        if target.role != body.role:
+            await session.execute(AuditLogTable.__table__.insert().values(
+                action="workspace_role_change", user_id=user.user_id, tenant_id=tenant.tenant_id,
+                metadata={"target_user_id": str(user_id), "before": target.role, "after": body.role},
+            ))
+            target.role = body.role
+        return UserPublic.model_validate(target, from_attributes=True)
 
 
 def _hash_jti(jti: str) -> str:
@@ -219,6 +254,7 @@ async def login(body: UserLoginRequest, request: Request, response: Response):
         display_name=row.get("display_name"),
         email_verified_at=row.get("email_verified_at"),
         status=row["status"],
+        role=row.get("role", "admin"),
         created_at=row.get("created_at"),
     )
     logger.info("Login: user_id={} tenant_id={}", user.user_id, user.tenant_id)

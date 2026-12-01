@@ -1,15 +1,173 @@
 import io
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from PIL import Image
+from pydantic import ValidationError
 
-from mediaforge.models.job import AssetOutput, GenerationContext, SkuInput
+from mediaforge.gateway.routers.tasks import _exception_code
+from mediaforge.models.job import AssetOutput, BatchSubmitPayload, GenerationContext, SkuInput, generation_slots
+from mediaforge.observability.cost_tracker import image_cost_estimate
+from mediaforge.orchestrator.nodes import route_after_generation
+from mediaforge.workers.image.detail_page import DetailPageWorker
 from mediaforge.workers.image.main_image import MainImageWorker
 from mediaforge.workers.image.pinduoduo_white_background import (
     PinduoduoWhiteBackgroundWorker,
 )
 from mediaforge.workers.platform_rules import aspect_ratio_for, generation_instruction
+
+
+def _apparel_photo_input(**changes):
+    return {
+        "sku_id": "ordered-photos",
+        "product_image_url": "cover.jpg",
+        "product_name": "Jacket",
+        "category": "apparel",
+        "target_platforms": ["amazon"],
+        "output_types": ["main_image", "detail_page"],
+        "product_photos": {"front": "front.jpg", "back": "back.jpg", "detail": "detail.jpg"},
+        "color_variant": "Navy",
+        **changes,
+    }
+
+
+def test_sku_accepts_legacy_roles_and_validates_ordered_selections():
+    main = "main_image:amazon"
+    scene = "detail_page:amazon:scene"
+    sku = SkuInput.model_validate(_apparel_photo_input(slot_product_photos={
+        main: "front",
+        scene: ["back", "detail", "front"],
+    }))
+    assert sku.product_photo_roles(main) == ["front"]
+    assert SkuInput.model_validate_json(sku.model_dump_json()).product_photo_roles(scene) == [
+        "back", "detail", "front",
+    ]
+    for changes in (
+        {"slot_product_photos": {main: []}},
+        {"slot_product_photos": {main: ["back", "back"]}},
+        {"slot_product_photos": {main: ["back", "detail"]}, "product_photos": {"back": "back.jpg"}},
+        {"skipped_image_slots": ["main_image:shopee"]},
+        {"output_types": ["main_image"], "skipped_image_slots": [main]},
+    ):
+        with pytest.raises(ValidationError):
+            SkuInput.model_validate(_apparel_photo_input(**changes))
+
+
+@pytest.mark.asyncio
+async def test_worker_passes_ordered_product_photos_to_generation_and_audit_and_omits_skips(monkeypatch):
+    store = AsyncMock()
+    store.get_asset.return_value = None
+    monkeypatch.setattr("mediaforge.db.job_store.JobStore", lambda *_: store)
+    monkeypatch.setattr("mediaforge.db.get_engine", lambda: None)
+    monkeypatch.setattr("mediaforge.db.get_redis", AsyncMock())
+    storage = AsyncMock()
+    storage.save_asset.side_effect = ["feature.png", "closeup.png"]
+    monkeypatch.setattr("mediaforge.workers.image.base.get_storage", lambda: storage)
+    client = AsyncMock()
+    client.generate_image.return_value = b"generated"
+    client.model_name = MagicMock(return_value="test-model")
+    worker = DetailPageWorker(client=client, model="pro")
+    audit = AsyncMock(return_value={"passed": True})
+    monkeypatch.setattr(worker, "_validate_generated_image", audit)
+    sku = SkuInput.model_validate(_apparel_photo_input(
+        product_photos={role: f"/api/v1/files/{role}.png" for role in ("front", "back", "detail")},
+        slot_product_photos={
+            "detail_page:amazon:scene": "back",
+            "detail_page:amazon:feature": ["back", "detail", "front"],
+        },
+        skipped_image_slots=["detail_page:amazon:scene"],
+    ))
+    context = GenerationContext(product_image_path="cover.jpg", input_matches=True, ref_image_path="style.jpg")
+    photos = {}
+    for role, color in (("front", "red"), ("back", "blue"), ("detail", "green")):
+        image = io.BytesIO()
+        Image.new("RGB", (24, 24), color).save(image, format="PNG")
+        photos[f"{role}.png"] = image.getvalue()
+    monkeypatch.setattr("mediaforge.storage.get_storage", lambda: storage)
+    storage.get_internal.side_effect = photos.get
+
+    result = await worker.run(sku, "tenant", "job", context)
+
+    assert not result.failed
+    assert [asset.platform for asset in result.success] == ["amazon:feature", "amazon:closeup"]
+    assert generation_slots(sku.target_platforms, sku.output_types, sku.skipped_image_slots) == [
+        ("main_image", "amazon"), ("detail_page", "amazon:feature"), ("detail_page", "amazon:closeup"),
+    ]
+    quote = image_cost_estimate(BatchSubmitPayload(skus=[sku]), "test-model")
+    assert (quote["slots"], quote["maximum_image_calls"]) == (3, 9)
+    for request in (client.generate_image.await_args_list[0], audit.await_args_list[0]):
+        assert request.kwargs["product_image_path"] == photos["back.png"]
+        assert request.kwargs["additional_product_images"] == (("detail", photos["detail.png"]), ("front", photos["front.png"]))
+        assert request.kwargs["ref_image_path"] == "style.jpg"
+    assert "Preserve the selected color variant: Navy" in client.generate_image.await_args_list[0].kwargs["prompt"]
+    assert context.image_attempts[0]["product_input_photos"] == [
+        {"role": "back", "url": "/api/v1/files/back.png"}, {"role": "detail", "url": "/api/v1/files/detail.png"},
+        {"role": "front", "url": "/api/v1/files/front.png"},
+    ]
+    assert context.image_attempts[1]["product_input_photos"] == [{"role": "cover", "url": "cover.jpg"}]
+    assert [request.args for request in storage.get_internal.await_args_list] == [("back.png",), ("detail.png",), ("front.png",)]
+
+
+@pytest.mark.parametrize(("mode", "missing_role", "unavailable_bytes", "label"), [
+    ("standard", "back", None, "背面"),
+    ("staged", "detail", b"corrupt photo", "细节"),
+    ("staged", "cover", None, "封面"),
+])
+@pytest.mark.asyncio
+async def test_unavailable_photo_fails_only_its_slot_before_image_calls(monkeypatch, mode, missing_role, unavailable_bytes, label):
+    store = AsyncMock()
+    store.get_asset.return_value = None
+    monkeypatch.setattr("mediaforge.db.job_store.JobStore", lambda *_: store)
+    monkeypatch.setattr("mediaforge.db.get_engine", lambda: None)
+    monkeypatch.setattr("mediaforge.db.get_redis", AsyncMock())
+    storage = AsyncMock()
+    storage.save_asset.return_value = "saved.png"
+    monkeypatch.setattr("mediaforge.workers.image.base.get_storage", lambda: storage)
+    monkeypatch.setattr("mediaforge.storage.get_storage", lambda: storage)
+    buffer = io.BytesIO()
+    Image.new("RGB", (24, 24), "blue").save(buffer, format="PNG")
+    image = buffer.getvalue()
+    photos = {f"{role}.png": image for role in ("cover", "front", "back", "detail")}
+    photos[f"{missing_role}.png"] = unavailable_bytes
+    storage.get_internal.side_effect = photos.get
+    client = AsyncMock()
+    client.generate_image.return_value = b"generated"
+    client.model_name = MagicMock(return_value="test-model")
+    worker = DetailPageWorker(client=client, model="pro")
+    audit = AsyncMock(return_value={"passed": True})
+    monkeypatch.setattr(worker, "_validate_generated_image", audit)
+    sku = SkuInput.model_validate(_apparel_photo_input(
+        product_image_url="/api/v1/files/cover.png",
+        product_photos={role: f"/api/v1/files/{role}.png" for role in ("front", "back", "detail")},
+        slot_product_photos={
+            "detail_page:amazon:closeup": ["front"],
+            **({"detail_page:amazon:feature": ["back", "detail"]} if missing_role != "cover" else {}),
+        },
+        skipped_image_slots=["detail_page:amazon:scene"],
+    ))
+    context = GenerationContext(product_image_path=sku.product_image_url, input_matches=True)
+
+    result = await worker.run(sku, "tenant", "job", context, generation_mode=mode)
+
+    assert [asset.platform for asset in result.failed] == ["amazon:feature"]
+    assert f"{label}照片无法读取" in result.failed[0].error
+    assert _exception_code(result.failed[0].error) == "original_missing"
+    assert route_after_generation({"failed": result.failed}) == "finalize_job"
+    assert [asset.platform for asset in result.success] == ["amazon:closeup"]
+    expected_calls = 2 if mode == "staged" else 1
+    assert client.generate_image.await_count == expected_calls
+    assert [attempt["image_calls"] for attempt in context.image_attempts] == [0, expected_calls]
+    assert client.generate_image.await_args.kwargs["product_image_path"] == image
+    assert audit.await_count == storage.save_asset.await_count == 1
+
+    # Repair reads the source again and reuses the already successful slot.
+    photos[f"{missing_role}.png"] = image
+    store.get_asset.side_effect = [None, dict(status="success", model_used="test-model", file_path="saved.png")]
+    repaired = await worker.run(sku, "tenant", "job", context, generation_mode=mode)
+    assert not repaired.failed
+    assert [asset.platform for asset in repaired.success] == ["amazon:feature", "amazon:closeup"]
+    assert client.generate_image.await_count == expected_calls * 2
+    assert storage.get_internal.await_args_list.count(call(f"{missing_role}.png")) == 2
 
 
 @pytest.mark.asyncio

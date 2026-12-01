@@ -1,12 +1,14 @@
 'use client'
 
-import { useState, type ReactNode } from 'react'
+import { useState, type FormEvent, type ReactNode } from 'react'
 import Image from 'next/image'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
+import { AmazonMediaReview } from './AmazonMediaReview'
+import { api } from '@/lib/api'
 import { AMAZON_BRIEF_LIMIT, amazonTime, downloadAmazonFile, revealAmazonSample, type AmazonProduct, type AmazonRun } from '@/lib/amazon-research'
 import {
   productCostFields,
@@ -15,6 +17,7 @@ import {
   productReportMarkdown,
   productSectionRequirements,
   productSectionMarkdown,
+  readProductCosts,
   safeProductAssetUrl,
   safeProductUrl,
   type ProductAnalysis,
@@ -44,14 +47,9 @@ function Markdown({ children }: { children: string }) {
   </div>
 }
 
-export function AmazonProductCostsFields({ saved }: { saved?: ProductCosts | null }) {
+export function AmazonProductCostsFields({ saved, editing = false }: { saved?: ProductCosts | null; editing?: boolean }) {
   const [enabled, setEnabled] = useState(!!saved)
-  return <details className="space-y-3 rounded-md border p-3" open={!!saved || undefined}>
-    <summary className="cursor-pointer text-sm font-medium">单品成本与对标假设（可选）</summary>
-    <label className="flex items-center gap-2 text-sm">
-      <input type="checkbox" name="include-product-costs" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} />填写测算参数
-    </label>
-    {enabled && <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+  const fields = <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
       {Object.entries(productCostFields).map(([key, label]) => {
         const previous = saved?.[key as keyof ProductCosts]
         const isNumeric = numericCostFields.has(key)
@@ -61,9 +59,74 @@ export function AmazonProductCostsFields({ saved }: { saved?: ProductCosts | nul
           min={isNumeric ? 0 : undefined}
           max={key.endsWith('_pct') ? 100 : undefined}
           step={integerCostFields.has(key) ? 1 : isNumeric ? 0.01 : undefined}
-          defaultValue={typeof previous !== 'number' ? previous ?? '' : key.endsWith('_pct') ? previous * 100 : previous}
+          defaultValue={typeof previous !== 'number' ? previous ?? '' : key.endsWith('_pct') ? Number((previous * 100).toPrecision(12)) : previous}
           maxLength={!isNumeric && !key.endsWith('_date') ? 240 : undefined}
           /></label>
+      })}
+  </div>
+  if (editing) return <><input type="hidden" name="include-product-costs" />{fields}</>
+  return <details className="space-y-3 rounded-md border p-3" open={!!saved || undefined}>
+    <summary className="cursor-pointer text-sm font-medium">单品成本与对标假设（可选）</summary>
+    <label className="flex items-center gap-2 text-sm">
+      <input type="checkbox" name="include-product-costs" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} />填写测算参数
+    </label>
+    {enabled && fields}
+  </details>
+}
+
+function ProductFinanceEditor({ run, depth, onRunChange }: {
+  run: AmazonRun
+  depth: ProductDepth
+  onRunChange: (run: AmazonRun) => void
+}) {
+  const [saving, setSaving] = useState(false)
+  const [message, setMessage] = useState('')
+  const [error, setError] = useState('')
+  const canEdit = ['done', 'partial_fail', 'failed', 'queue_failed'].includes(run.status)
+  const saved = depth.finance_costs ?? run.inputs.product_costs
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!canEdit || saving) return
+    const costs = readProductCosts(new FormData(event.currentTarget)) ?? {}
+    setSaving(true)
+    setError('')
+    setMessage('')
+    try {
+      const updated = await api.put<AmazonRun>(`/v1/research/amazon/runs/${run.id}/product-costs`, costs)
+      onRunChange(updated)
+      setMessage('已保存并更新当前报告。')
+    } catch (error) {
+      setError(error instanceof Error ? error.message : '复算保存失败。')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return <details className="rounded-md border p-3">
+    <summary className="cursor-pointer text-sm font-medium">补录成本与销量标定</summary>
+    <form className="mt-3 space-y-3" onSubmit={save}>
+      <p className="text-sm text-muted-foreground">金额以美元计。销量标定须与本快照的类目和 BSR 一致，并提供来源与日期。清空已填参数后可保存为空。</p>
+      <fieldset className="space-y-3" disabled={!canEdit || saving}>
+        <AmazonProductCostsFields key={JSON.stringify(saved)} saved={saved} editing />
+        <Button type="submit" size="sm" variant="outline">{saving ? '正在复算' : '保存并复算'}</Button>
+      </fieldset>
+      {message && <p role="status" className="text-sm text-muted-foreground">{message}</p>}
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+    </form>
+    {!!depth.finance_history?.length && <div className="mt-3 space-y-2 border-t pt-3 text-sm">
+      <h4 className="font-medium">复算历史 · 同一份采集证据</h4>
+      {[...depth.finance_history].reverse().map((revision) => {
+        const fields = (Object.keys(productCostFields) as Array<keyof ProductCosts>)
+          .filter((field) => (revision.previous_costs?.[field] ?? null) !== (revision.costs[field] ?? null))
+        return <details key={revision.saved_at} className="rounded-md border p-2">
+          <summary className="cursor-pointer">{amazonTime(revision.saved_at)} · 单件利润 {revision.previous_finance?.unit_profit ?? '未知'} → {revision.finance.unit_profit ?? '未知'} USD</summary>
+          <ul className="ml-4 mt-2 list-disc">
+            {fields.map((field) => <li key={field} className="break-words">{productCostFields[field]} · {revision.previous_costs?.[field] ?? '未知'} → {revision.costs[field] ?? '未填'}</li>)}
+            <li>ROI · {revision.previous_finance?.roi_pct ?? '未知'} → {revision.finance.roi_pct ?? '未知'} %</li>
+            <li>证据采集轮次 {revision.attempt}</li>
+          </ul>
+        </details>
       })}
     </div>}
   </details>
@@ -75,8 +138,9 @@ function ReviewSamples({ rows }: { rows: ProductReviewSample[] }) {
     {rows.map((review, index) => <li className="space-y-1 border-b pb-2" key={review.id || `${review.source}-${index}`}>
       <p className="whitespace-pre-wrap">{review.text}</p>
       <p className="text-xs text-muted-foreground">
-        {review.source === 'manual' ? '手动提供' : '商品页样本'} · {review.stars ?? '星级未知'} 星 · {review.date ?? '日期未知'}
-        {review.variant ? ` · ${review.variant}` : ''} · {review.verified == null ? '验证状态未知' : review.verified ? '已验证购买' : '未标记验证'}
+        {review.source === 'manual' ? '手动提供' : 'Amazon 样本'} · {review.stars == null ? '星级未知' : `${review.stars} 星`} · {review.date ?? '日期未知'}
+        {review.variant ? ` · ${review.variant}` : ' · 变体未知'} · {review.verified == null ? '验证状态未知' : review.verified ? '已标记验证购买' : '未标记验证'}
+        {review.source_detail && ` · 来源 ${review.source_detail}`}
         {review.helpful == null ? '' : ` · ${review.helpful} 人认为有帮助`}
         {review.url && <> · <ExternalLink href={review.url}>来源链接</ExternalLink></>}
       </p>
@@ -169,16 +233,17 @@ function ProductSectionDetails({ section, download, children }: { section: Produ
     <div className="mt-3 space-y-3">
       <div className="flex justify-end"><Button type="button" variant="outline" size="sm" onClick={() => download(productSectionMarkdown(section), `${section.req.toLowerCase()}.md`)}>下载本专题 Markdown</Button></div>
       {section.summary.length > 0 ? <div className="space-y-2">{section.summary.map((line, index) => <Markdown key={`${index}-${line}`}>{line}</Markdown>)}</div> : <p className="text-sm text-muted-foreground">专题摘要未知。</p>}
+      {children}
       {section.tables.map((table, index) => <div className="overflow-x-auto rounded border" key={`${table.title}-${index}`}>
         <table className="w-full text-left text-sm"><caption className="p-2 text-left font-medium">{table.title}</caption>
           <thead className="bg-muted"><tr>{table.columns.map((column, at) => <th scope="col" className="p-2" key={`${column}-${at}`}>{column}</th>)}</tr></thead>
-          <tbody>{table.rows.map((row, rowIndex) => <tr className="border-t" key={rowIndex}>{table.columns.map((_, columnIndex) => <td className="min-w-24 p-2 align-top" key={columnIndex}>{row[columnIndex] ?? '未知'}</td>)}</tr>)}</tbody>
+          <tbody>{table.rows.length === 0 && <tr><td className="p-2 text-muted-foreground" colSpan={table.columns.length}>暂无可核对的样本。</td></tr>}
+            {table.rows.map((row, rowIndex) => <tr className="border-t" key={rowIndex}>{table.columns.map((_, columnIndex) => <td className="min-w-24 p-2 align-top" key={columnIndex}>{row[columnIndex] ?? '未知'}</td>)}</tr>)}</tbody>
         </table>
       </div>)}
       {section.sources.length > 0 && <details className="rounded border p-3 text-sm"><summary className="cursor-pointer font-medium">引用来源 · {section.sources.length}</summary>
         <ul className="mt-2 space-y-1">{section.sources.map((source, index) => <li key={`${source.url}-${index}`}><ExternalLink href={source.url}>{source.label || '来源'}</ExternalLink>{source.asin ? ` · ${source.asin}` : ''}{source.collected_at ? ` · ${source.collected_at}` : ''}</li>)}</ul>
       </details>}
-      {children}
     </div>
   </details>
 }
@@ -198,13 +263,13 @@ function FinanceOverview({ analysis }: { analysis: ProductAnalysis }) {
   </div>
 }
 
-type ProductReportProps = { run: AmazonRun; onBrief: (text: string) => void; briefButtonLabel: string; onStore?: (url: string) => void }
+type ProductReportProps = { run: AmazonRun; onRunChange: (run: AmazonRun) => void; onBrief: (text: string) => void; briefButtonLabel: string; onStore?: (url: string) => void }
 
 export function AmazonProductReport(props: ProductReportProps) {
   return <ProductReport key={props.run.id} {...props} />
 }
 
-function ProductReport({ run, onBrief, briefButtonLabel, onStore }: ProductReportProps) {
+function ProductReport({ run, onRunChange, onBrief, briefButtonLabel, onStore }: ProductReportProps) {
   const depth: ProductDepth | null = run.snapshot.product_depth ?? null
   const analysis = depth?.analysis ?? null
   const sectionsByReq = new Map((analysis?.sections ?? []).map((section) => [section.req, section]))
@@ -298,7 +363,8 @@ function ProductReport({ run, onBrief, briefButtonLabel, onStore }: ProductRepor
       <div className="space-y-2">{productSectionRequirements.map((req) => {
         const section: ProductSection = sectionsByReq.get(req) ?? { req, title: req, status: 'unknown', summary: ['本专题未返回分析内容，证据未知。'], tables: [], sources: [] }
         return <ProductSectionDetails key={req} section={section} download={file}>
-          {req === 'REQ-027' && shotEditor}
+          {req === 'REQ-025' && depth.overview && <ProductFinanceEditor run={run} depth={depth} onRunChange={onRunChange} />}
+          {req === 'REQ-027' && <><AmazonMediaReview run={run} depth={depth} onRunChange={onRunChange} />{shotEditor}</>}
           {req === 'REQ-028' && listingEditor}
         </ProductSectionDetails>
       })}</div>
@@ -326,9 +392,14 @@ function ProductReport({ run, onBrief, briefButtonLabel, onStore }: ProductRepor
 
     <section className="space-y-3 border-t pt-4" aria-label="评论采样">
       <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="font-medium">评论原始样本与采样分组 · {depth.review_pages.length}</h3>
-        <Button type="button" size="sm" variant="outline" onClick={() => file(JSON.stringify(depth.review_pages, null, 2) + '\n', 'product-review-samples.json', 'application/json')}>下载评论 JSON</Button></div>
+        <Button type="button" size="sm" variant="outline" onClick={() => file(JSON.stringify(depth.review_pages, null, 2) + '\n', 'product-review-samples.json', 'application/json')}>下载公开评论 JSON</Button></div>
+      {!!depth.authorized_reviews?.length && <details className="rounded border p-3">
+        <summary className="cursor-pointer text-sm font-medium">用户提供的授权评论 · {depth.authorized_reviews.length} 条</summary>
+        <div className="mt-3"><ReviewSamples rows={depth.authorized_reviews} /></div>
+        <Button type="button" size="sm" variant="outline" className="mt-2" onClick={() => file(JSON.stringify(depth.authorized_reviews, null, 2) + '\n', 'authorized-review-samples.json', 'application/json')}>下载授权评论 JSON</Button>
+      </details>}
       {depth.review_pages.map((page, index) => <details className="rounded border p-3" key={`${page.bucket}-${page.url}-${index}`}>
-        <summary className="cursor-pointer text-sm font-medium">{page.bucket} · {page.rows.length} 条 · {page.limited ? '采样受限' : '采样状态正常'}</summary>
+        <summary className="cursor-pointer text-sm font-medium">{{ one: '1 星', two: '2 星', three: '3 星', four: '4 星', five: '5 星', recent: '近期' }[page.bucket]} · {page.rows.length} 条 · {page.limited ? '采样受限或到达上限' : '采样状态正常'}</summary>
         <div className="my-2 flex flex-wrap gap-3 text-sm"><span>采集 {page.collected_at}</span><ExternalLink href={page.url}>采样来源</ExternalLink>
           <Button type="button" size="sm" variant="outline" onClick={() => file(JSON.stringify(page, null, 2) + '\n', `product-reviews-${page.bucket}-${index + 1}.json`, 'application/json')}>下载本分组</Button></div>
         <ReviewSamples rows={page.rows} />

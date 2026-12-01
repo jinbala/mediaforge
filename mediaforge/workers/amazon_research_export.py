@@ -21,6 +21,7 @@ from mediaforge.models.amazon_research_export import (
     ResearchSourceSamples,
 )
 from mediaforge.models.amazon_research_run import AmazonResearchRun, AmazonRevenueTotals
+from mediaforge.workers.amazon_product_analysis import analyze_product_media
 from mediaforge.workers.amazon_store_recommendations import (
     StoreRecommendation,
     build_store_recommendations,
@@ -489,15 +490,25 @@ def _product_sections(run: AmazonResearchRun, sources: _Sources) -> list[Researc
     depth = run.snapshot.product_depth
     analysis = depth.analysis if depth else None
     saved = {section.req: section for section in analysis.sections} if analysis else {}
+    if depth and depth.overview and depth.media_reviews and "REQ-027" not in saved:
+        # 兼容只采到商品页、未生成分析的历史或部分成功任务。
+        saved["REQ-027"] = analyze_product_media(depth, analysis.image_plan if analysis else [])
     costs = run.inputs.product_costs
+    if depth and depth.finance_costs is not None:
+        costs = depth.finance_costs
     has_costs = costs is not None and bool(costs.model_dump(exclude_none=True))
-    manual_reviews = bool(
-        depth
-        and depth.overview
-        and any(
+    manual_reviews = bool(depth and (depth.authorized_reviews or (
+        depth.overview and any(
             row.source == "manual"
             for row in chain(depth.overview.reviews, depth.overview.product.reviews)
         )
+    )))
+    media_id = (
+        sources.add("manual", "用户逐项审阅的媒体", status="provided", manual=True)
+        if depth and depth.overview and any(
+            row.collected_at == depth.overview.collected_at for row in depth.media_reviews
+        )
+        else None
     )
     cost_id = (
         sources.add("manual", "用户填写的成本或销量标定", status="provided", manual=True)
@@ -531,14 +542,16 @@ def _product_sections(run: AmazonResearchRun, sources: _Sources) -> list[Researc
         provenance: list[ReportProvenance] = ["observed"] if item.sources else []
         is_manual = (has_costs and key in {"REQ-025", "REQ-029"}) or (
             manual_reviews and key in {"REQ-024", "REQ-026", "REQ-027", "REQ-029"}
-        )
+        ) or (media_id is not None and key == "REQ-027")
         if is_manual:
             provenance.append("manual")
             if key in {"REQ-025", "REQ-029"} and cost_id:
                 source_ids.append(cost_id)
             if key in {"REQ-024", "REQ-026", "REQ-027", "REQ-029"} and review_id:
                 source_ids.append(review_id)
-        if key >= "REQ-025" and any(table.rows for table in item.tables):
+            if key == "REQ-027" and media_id:
+                source_ids.append(media_id)
+        if key >= "REQ-025" and key != "REQ-027" and any(table.rows for table in item.tables):
             provenance.append("estimate")
         if item.status != "complete" or not provenance:
             provenance.append("unknown")

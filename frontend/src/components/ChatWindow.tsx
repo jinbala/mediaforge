@@ -27,8 +27,10 @@ import {
   X,
 } from 'lucide-react'
 
-import { api } from '@/lib/api'
+import { api, ApiError } from '@/lib/api'
 import { useAuth } from '@/store/auth'
+import { agentDraftStorage } from '@/lib/generation-drafts'
+import type { BatchSubmitPayload, ImageQuote } from '@/types/job'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { Card, CardContent } from '@/components/ui/card'
@@ -52,7 +54,7 @@ import {
   type ReferenceProduct,
 } from '@/components/ReferenceProductPicker'
 import type { JobDetail, JobStatus } from '@/types/job'
-import { PLATFORM_OPTIONS } from '@/lib/sku-options'
+import { GENERATION_OUTPUT_LABELS, PLATFORM_OPTIONS, generationPlan, plannedImageCount } from '@/lib/sku-options'
 import { useModels } from '@/hooks/useModels'
 
 type MessageContextImage = {
@@ -115,6 +117,7 @@ type AgentConfirmation = {
   summary: {
     sku_id: string
     product_name: string
+    skus?: { sku_id: string; product_name: string }[]
     platforms: string[]
     output_types: string[]
     image_model: string
@@ -289,9 +292,12 @@ function ConfirmationCard({
 }) {
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [previewing, setPreviewing] = useState(false)
+  const [estimate, setEstimate] = useState<{ fingerprint: string; quote: ImageQuote }>()
+  const user = useAuth((state) => state.user)
   const summary = confirmation.summary
   const { imageModels } = useModels()
-  const [platform, setPlatform] = useState(summary.platforms[0] || '')
+  const [platforms, setPlatforms] = useState(summary.platforms)
   const [outputTypes, setOutputTypes] = useState(summary.output_types)
   const [presentationMode, setPresentationMode] = useState<string>(summary.presentation_mode || 'auto')
   const [modelPreference, setModelPreference] = useState<string>(summary.model_preference || 'auto')
@@ -302,17 +308,47 @@ function ConfirmationCard({
   const [useReference, setUseReference] = useState(summary.reference_mode !== 'none' && Boolean(summary.ref_sku_id || referenceImageUrl))
 
   const changePlatform = (value: string) => {
-    setPlatform(value)
-    if (value !== 'pinduoduo') {
+    const next = platforms.includes(value) ? platforms.filter((item) => item !== value) : [...platforms, value]
+    setPlatforms(next)
+    if (!next.includes('pinduoduo')) {
       setOutputTypes((current) => current.filter((item) => item !== 'pdd_white_background'))
     }
   }
 
   const toggleOutputType = (value: string) => {
-    if (value === 'pdd_white_background' && platform !== 'pinduoduo') return
+    if (value === 'pdd_white_background' && !platforms.includes('pinduoduo')) return
     setOutputTypes((current) => current.includes(value)
       ? current.length > 1 ? current.filter((item) => item !== value) : current
       : [...current, value])
+  }
+
+  const confirmationPayload = {
+    confirmation_id: confirmation.confirmation_id, target_platforms: platforms, output_types: outputTypes,
+    presentation_mode: presentationMode, model_preference: presentationMode === 'product_only' ? 'auto' : modelPreference,
+    style_hint: styleHint, image_model: imageModel, aspect_ratio: aspectRatio, image_size: imageSize,
+    reference_mode: useReference ? 'specified' : summary.reference_mode === 'auto' ? undefined : 'none',
+  }
+  const fingerprint = JSON.stringify(confirmationPayload)
+
+  const preview = async (openDraft: boolean) => {
+    if (!user || submitting || previewing) return
+    setPreviewing(true)
+    setError(null)
+    const key = agentDraftStorage(user.tenant_id, user.user_id, confirmation.confirmation_id)
+    try {
+      const result = await api.post<{ batch: BatchSubmitPayload; quote: ImageQuote }>('/v1/agent/confirm/preview', confirmationPayload)
+      setEstimate({ fingerprint, quote: result.quote })
+      sessionStorage.setItem(key, JSON.stringify(result.batch))
+      if (openDraft) window.location.assign('/batch?agentDraftId=' + encodeURIComponent(confirmation.confirmation_id))
+    } catch (err) {
+      if (openDraft && err instanceof ApiError && err.status === 404 && sessionStorage.getItem(key)) {
+        window.location.assign('/batch?agentDraftId=' + encodeURIComponent(confirmation.confirmation_id))
+        return
+      }
+      setError(err instanceof Error ? err.message : '读取草稿失败')
+    } finally {
+      setPreviewing(false)
+    }
   }
 
   const confirm = async () => {
@@ -321,22 +357,16 @@ function ConfirmationCard({
     try {
       const result = await api.post<{ job_id: string }>(
         '/v1/agent/confirm',
-        {
-          confirmation_id: confirmation.confirmation_id,
-          target_platforms: [platform],
-          output_types: outputTypes,
-          presentation_mode: presentationMode,
-          model_preference: presentationMode === 'product_only' ? 'auto' : modelPreference,
-          style_hint: styleHint,
-          image_model: imageModel,
-          aspect_ratio: aspectRatio,
-          image_size: imageSize,
-          reference_mode: useReference ? 'specified' : 'none',
-        },
+        confirmationPayload,
       )
       onConfirmed(result.job_id)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '任务确认失败')
+      try {
+        const result = await api.get<{ job_id: string }>('/v1/agent/confirm/' + encodeURIComponent(confirmation.confirmation_id))
+        onConfirmed(result.job_id)
+      } catch {
+        setError(err instanceof Error ? err.message : '任务确认失败，可再次确认核对原任务')
+      }
     } finally {
       setSubmitting(false)
     }
@@ -356,25 +386,25 @@ function ConfirmationCard({
           )}
         </div>
         <div className="grid content-start gap-2 text-xs sm:grid-cols-2">
-          <span className="rounded-md bg-muted/30 px-2.5 py-2"><span className="block text-[10px] text-muted-foreground">商品</span>{summary.product_name || summary.sku_id}</span>
+          <span className="min-w-0 rounded-md bg-muted/30 px-2.5 py-2"><span className="block text-[10px] text-muted-foreground">商品</span>{summary.skus?.length ? summary.skus.map((item) => item.product_name || item.sku_id).join('、') : summary.product_name || summary.sku_id}</span>
           <span className="rounded-md bg-muted/30 px-2.5 py-2"><span className="block text-[10px] text-muted-foreground">尺寸与模型</span>{summary.image_size} · {summary.aspect_ratio} · {summary.image_model}</span>
-          <label className="rounded-md bg-muted/30 px-2.5 py-2 sm:col-span-2">
-            <span className="mb-1 block text-[10px] text-muted-foreground">目标平台（提交前可修改）</span>
-            <Select value={platform} onValueChange={changePlatform}>
-              <SelectTrigger className="h-8 bg-background"><SelectValue /></SelectTrigger>
-              <SelectContent>{PLATFORM_OPTIONS.map((option) => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent>
-            </Select>
-          </label>
+          <fieldset className="rounded-md bg-muted/30 px-2.5 py-2 sm:col-span-2">
+            <legend className="text-[10px] text-muted-foreground">目标平台</legend>
+            <div className="flex flex-wrap gap-2">{PLATFORM_OPTIONS.map((option) => <label key={option.value} className="flex items-center gap-1"><input type="checkbox" checked={platforms.includes(option.value)} onChange={() => changePlatform(option.value)} />{option.label}</label>)}</div>
+          </fieldset>
           <div className="rounded-md bg-muted/30 px-2.5 py-2 sm:col-span-2">
             <span className="mb-1.5 block text-[10px] text-muted-foreground">输出类型（可多选）</span>
             <div className="flex flex-wrap gap-1.5">
               {OUTPUT_TYPE_OPTIONS.map((option) => {
                 const selected = outputTypes.includes(option.value)
-                const disabled = option.value === 'pdd_white_background' && platform !== 'pinduoduo'
+                const disabled = option.value === 'pdd_white_background' && !platforms.includes('pinduoduo')
                 return <button key={option.value} type="button" disabled={disabled} onClick={() => toggleOutputType(option.value)} className={`rounded-md border px-2.5 py-1.5 text-[11px] transition-colors ${selected ? 'border-primary bg-primary/10 text-primary' : 'bg-background text-muted-foreground'} disabled:cursor-not-allowed disabled:opacity-40`}>{option.label}</button>
               })}
             </div>
           </div>
+          <details className="rounded-md bg-muted/30 px-2.5 py-2 sm:col-span-2"><summary className="cursor-pointer">计划图位 · {(summary.skus?.length || 1)} 款共 {plannedImageCount(platforms, outputTypes) * (summary.skus?.length || 1)} 张</summary>
+            <ul>{generationPlan(platforms, outputTypes).map((row) => <li key={row.platform}>{row.label} · {row.slots.map((slot) => GENERATION_OUTPUT_LABELS[slot]).join('、')}</li>)}</ul>
+          </details>
           <label className="rounded-md bg-muted/30 px-2.5 py-2">
             <span className="mb-1 block text-[10px] text-muted-foreground">商品展示方式</span>
             <Select value={presentationMode} onValueChange={setPresentationMode}>
@@ -406,11 +436,17 @@ function ConfirmationCard({
           </label>
         </div>
       </div>
-      <div className="mt-3 flex items-center gap-2"><Button className="h-8" size="sm" onClick={confirm} disabled={submitting}>
+      <div className="mt-3 flex flex-wrap items-center gap-2"><Button className="h-8" size="sm" onClick={confirm} disabled={submitting || previewing || !plannedImageCount(platforms, outputTypes)}>
         {submitting && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}
         确认并提交
-      </Button><span className="text-[10px] text-muted-foreground">平台和输出类型以当前卡片选择为准</span></div>
-      {error && <p className="mt-2 text-xs text-destructive">{error}</p>}
+      </Button>
+        <Button size="sm" variant="outline" onClick={() => void preview(false)} disabled={submitting || previewing || !plannedImageCount(platforms, outputTypes)}>估算费用</Button>
+        <Button size="sm" variant="outline" onClick={() => void preview(true)} disabled={submitting || previewing}>在创作表单编辑</Button>
+      </div>
+      {estimate?.fingerprint === fingerprint && <p role="status" className="mt-2 text-xs text-muted-foreground">
+        {estimate.quote.maximum_usd === null ? '图片费用未知' : `图片费用预计 USD ${estimate.quote.minimum_usd}–${estimate.quote.maximum_usd}`} · 最多 {estimate.quote.maximum_image_calls} 次图片调用、{estimate.quote.maximum_output_audits} 次单图质检
+      </p>}
+      {error && <p role="alert" className="mt-2 text-xs text-destructive">{error}</p>}
     </div>
   )
 }

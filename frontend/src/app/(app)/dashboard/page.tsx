@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react'
 import Link from 'next/link'
+import { useRouter } from 'next/navigation'
 import {
   AlertTriangle,
   ArrowRight,
@@ -22,6 +23,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
+import { useAuth } from '@/store/auth'
 
 type OverviewJob = {
   job_id: string
@@ -51,13 +53,21 @@ type Overview = {
   recent_jobs: OverviewJob[]
   recent_assets: OverviewAsset[]
   metrics: {
+    since: string
+    task_count_7d: number
     generated_assets_7d: number
     quality_pass_rate_7d: number | null
+    final_quality_pass_rate_7d: number | null
+    quality_slots_7d: number
+    manual_review_total_7d: number
+    manual_review_approved_7d: number
     average_duration_seconds_7d: number | null
+    duration_samples_7d: number
     active_jobs: number
   }
   analytics: {
     estimated_cost_usd_7d: number
+    unknown_rate_assets_7d: number
     platforms: Array<{ name: string; count: number }>
     models: Array<{ name: string; total: number; success_rate: number }>
     references: Array<{ sku_id: string; count: number }>
@@ -66,8 +76,8 @@ type Overview = {
 
 const EMPTY: Overview = {
   active_jobs: [], attention_jobs: [], recent_jobs: [], recent_assets: [],
-  metrics: { generated_assets_7d: 0, quality_pass_rate_7d: null, average_duration_seconds_7d: null, active_jobs: 0 },
-  analytics: { estimated_cost_usd_7d: 0, platforms: [], models: [], references: [] },
+  metrics: { since: '', task_count_7d: 0, generated_assets_7d: 0, quality_pass_rate_7d: null, final_quality_pass_rate_7d: null, quality_slots_7d: 0, manual_review_total_7d: 0, manual_review_approved_7d: 0, average_duration_seconds_7d: null, duration_samples_7d: 0, active_jobs: 0 },
+  analytics: { estimated_cost_usd_7d: 0, unknown_rate_assets_7d: 0, platforms: [], models: [], references: [] },
 }
 
 // 按任务 ID 记住当前浏览器隐藏的工作台提醒，任务状态仍由后端维护。
@@ -94,10 +104,27 @@ function statusLabel(status: string) {
 }
 
 export default function DashboardPage() {
+  const router = useRouter()
+  const role = useAuth((state) => state.user?.role)
   const [overview, setOverview] = useState<Overview>(EMPTY)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [hiddenAttentionJobs, setHiddenAttentionJobs] = useState(readHiddenAttentionJobs)
+  const [sampleBusy, setSampleBusy] = useState(false)
+  const [sampleError, setSampleError] = useState('')
+
+  async function startSample() {
+    setSampleBusy(true)
+    setSampleError('')
+    try {
+      const { job_id } = await api.post<{ job_id: string }>('/v1/tasks/review-sample', {})
+      router.push(`/tasks?jobId=${job_id}`)
+    } catch (caught) {
+      setSampleError(caught instanceof Error ? caught.message : '打开示例失败')
+    } finally {
+      setSampleBusy(false)
+    }
+  }
 
   const hideAttentionJob = (jobId: string) => {
     // 先合并浏览器记录，保留其他标签页已经隐藏的提醒。
@@ -146,9 +173,18 @@ export default function DashboardPage() {
         <div className="flex flex-wrap gap-2">
           <Button asChild variant="outline"><Link href="/research"><Search className="mr-2 h-4 w-4" />亚马逊调研</Link></Button>
           <Button asChild variant="outline"><Link href="/products"><LibraryBig className="mr-2 h-4 w-4" />选择爆款参考</Link></Button>
-          <Button asChild><Link href="/batch"><Plus className="mr-2 h-4 w-4" />生成单品爆款图</Link></Button>
+          {role !== 'reviewer' && <Button asChild><Link href="/batch"><Plus className="mr-2 h-4 w-4" />生成单品爆款图</Link></Button>}
         </div>
       </header>
+
+      <details className="rounded-md border p-3 text-sm">
+        <summary className="cursor-pointer font-medium">体验审图和交付</summary>
+        <p className="mt-2 text-muted-foreground">使用系统内置的合成商品图和两个示例版本。打开示例、审图和下载均不调用图片服务。真实任务和模型服务测试可能产生费用。</p>
+        <Button type="button" className="mt-2" size="sm" variant="outline" disabled={sampleBusy} onClick={startSample}>
+          {sampleBusy ? '正在打开' : '打开免计费示例'}
+        </Button>
+        {sampleError && <p role="alert" className="mt-2 text-destructive">{sampleError}</p>}
+      </details>
 
       {error && <div className="flex items-center justify-between rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive"><span>{error}</span><Button size="sm" variant="ghost" onClick={() => void load()}><RefreshCw className="h-4 w-4" /></Button></div>}
 
@@ -181,19 +217,21 @@ export default function DashboardPage() {
 
       <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         {[
-          ['近 7 天生成', `${overview.metrics.generated_assets_7d} 张`, ImageIcon],
-          ['一次质检通过率', overview.metrics.quality_pass_rate_7d === null ? '暂无数据' : `${overview.metrics.quality_pass_rate_7d}%`, CheckCircle2],
-          ['平均生成耗时', durationLabel(overview.metrics.average_duration_seconds_7d), Clock3],
-          ['正在生成', `${overview.metrics.active_jobs} 个任务`, Sparkles],
-        ].map(([label, value, Icon]) => (
+          { label: '近 7 天生成', value: `${overview.metrics.generated_assets_7d} 张`, Icon: ImageIcon, basis: '成功素材记录' },
+          { label: '首轮／最终机器过检', value: overview.metrics.quality_pass_rate_7d == null ? '暂无数据' : `${overview.metrics.quality_pass_rate_7d}% / ${overview.metrics.final_quality_pass_rate_7d}%`, Icon: CheckCircle2, basis: `近 7 天质检 · ${overview.metrics.quality_slots_7d} 个图位` },
+          { label: '人工通过', value: overview.metrics.manual_review_total_7d ? `${overview.metrics.manual_review_approved_7d} / ${overview.metrics.manual_review_total_7d} 版` : '暂无数据', Icon: CheckCircle2, basis: '近 7 天更新人工审图结论' },
+          { label: '平均生成耗时', value: durationLabel(overview.metrics.average_duration_seconds_7d), Icon: Clock3, basis: `近 7 天创建 · ${overview.metrics.duration_samples_7d}/${overview.metrics.task_count_7d} 个任务 · 含排队` },
+          { label: '正在处理', value: `${overview.metrics.active_jobs} 个任务`, Icon: Sparkles, basis: '当前待执行或运行的任务' },
+        ].map(({ label, value, Icon, basis }) => (
           <Card key={label as string} className="border-border/80 bg-card/70">
             <CardContent className="flex items-center gap-4 p-4">
               <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-primary/10 text-primary"><Icon className="h-4 w-4" /></div>
-              <div><p className="text-xs text-muted-foreground">{label as string}</p><p className="mt-1 text-lg font-semibold tabular-nums">{value as string}</p></div>
+              <div><p className="text-xs text-muted-foreground">{label}</p><p className="mt-1 text-lg font-semibold tabular-nums">{value}</p><p className="text-xs text-muted-foreground">{basis}</p></div>
             </CardContent>
           </Card>
         ))}
       </section>
+      {overview.metrics.since && <Link className="text-sm text-primary underline" href={`/tasks?since=${encodeURIComponent(overview.metrics.since)}`}>查看统计时间窗内的任务</Link>}
 
       {overview.active_jobs.length > 0 && (
         <section className="rounded-xl border bg-card">
@@ -227,7 +265,7 @@ export default function DashboardPage() {
       </section>
 
       <section>
-        <div className="mb-3"><h2 className="font-semibold">近 7 天运行观察</h2><p className="text-xs text-muted-foreground">用于判断平台用量、模型稳定性和参考商品复用情况；成本为模型单价估算，不是实际账单。</p></div>
+        <div className="mb-3"><h2 className="font-semibold">近 7 天运行观察</h2><p className="text-xs text-muted-foreground">成本按素材和模型单价估算。{overview.analytics.unknown_rate_assets_7d > 0 && `另有 ${overview.analytics.unknown_rate_assets_7d} 个素材记录缺少报价。`}</p></div>
         <div className="grid gap-3 lg:grid-cols-3">
           <div className="rounded-xl border bg-card p-4"><div className="flex items-center justify-between"><p className="text-sm font-medium">平台生成量</p><span className="text-xs text-muted-foreground">成功图片</span></div><div className="mt-4 space-y-3">{overview.analytics.platforms.slice(0, 5).map((item) => <div key={item.name} className="flex items-center justify-between text-sm"><span className="uppercase">{item.name}</span><span className="tabular-nums text-muted-foreground">{item.count} 张</span></div>)}{overview.analytics.platforms.length === 0 && <p className="text-sm text-muted-foreground">暂无数据</p>}</div></div>
           <div className="rounded-xl border bg-card p-4"><div className="flex items-center justify-between"><p className="text-sm font-medium">模型成功率</p><span className="text-xs text-muted-foreground">估算成本 ${overview.analytics.estimated_cost_usd_7d.toFixed(2)}</span></div><div className="mt-4 space-y-3">{overview.analytics.models.slice(0, 4).map((item) => <div key={item.name}><div className="mb-1 flex justify-between gap-3 text-xs"><span className="truncate">{item.name}</span><span className="tabular-nums text-muted-foreground">{item.success_rate}% · {item.total} 次</span></div><Progress value={item.success_rate} className="h-1.5" /></div>)}{overview.analytics.models.length === 0 && <p className="text-sm text-muted-foreground">暂无数据</p>}</div></div>

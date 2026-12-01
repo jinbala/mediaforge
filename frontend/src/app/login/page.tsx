@@ -1,8 +1,7 @@
 'use client'
 
 import Link from 'next/link'
-import { useEffect, useState } from 'react'
-import { useRouter } from 'next/navigation'
+import { useState } from 'react'
 import { ImageIcon, Loader2, Search, WandSparkles } from 'lucide-react'
 
 import { useAuth } from '@/store/auth'
@@ -19,15 +18,10 @@ const workflow = [
 const allowSelfSignup = process.env.NEXT_PUBLIC_ALLOW_SELF_SIGNUP === 'true'
 
 export default function LoginPage() {
-  const router = useRouter()
-  const { login, isAuthenticated, tenant, isLoading, error, clearError } = useAuth()
+  const { login, isLoading, error, clearError } = useAuth()
   const [account, setAccount] = useState('')
   const [password, setPassword] = useState('')
   const [localError, setLocalError] = useState<string | null>(null)
-
-  useEffect(() => {
-    if (isAuthenticated && tenant) router.replace('/dashboard')
-  }, [isAuthenticated, tenant, router])
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault()

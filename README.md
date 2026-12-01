@@ -130,14 +130,16 @@ flowchart TB
 
 ## 快速开始
 
-推荐使用 Docker Compose 启动完整服务。首次启动会自动构建前后端、创建 MinIO Bucket，并执行 Alembic 数据库迁移。
+推荐使用 Docker Compose 启动完整服务。首次启动会构建前后端和 MinIO，创建私有 Bucket，并执行 Alembic 数据库迁移。首次构建会下载基础镜像和依赖。
 
 ### 环境要求
 
 - Docker Engine 24+
 - Docker Compose v2
-- OpenRouter API Key
-- DashScope API Key
+- 真实调用图片或助手模型需对应服务凭证
+- 向量检索需 Milvus 或 Zilliz Cloud，以及 DashScope API Key
+
+数据留存与隔离恢复见 [备份与恢复](docs/architecture.md#备份与恢复)。
 
 ### 1. 获取代码并配置环境变量
 
@@ -147,11 +149,9 @@ cd mediaforge
 cp .env.example .env
 ```
 
-编辑 `.env`，至少需要设置：
+编辑 `.env`，为本地登录和存储设置随机密钥与密码：
 
 ```dotenv
-OPENROUTER_API_KEY=sk-or-...
-DASHSCOPE_API_KEY=sk-...
 JWT_SECRET=replace-with-a-random-secret
 
 POSTGRES_PASSWORD=replace-with-a-strong-password
@@ -165,7 +165,23 @@ MinIO Bucket 默认保持私有。浏览器通过 `MINIO_PUBLIC_BASE_URL=/api/v1
 > [!WARNING]
 > 示例中的 MinIO 账号密码只适合本地体验。生产环境必须更换 JWT Secret、MinIO 密码和数据库密码，并通过 HTTPS 暴露服务。
 
-### 2. 选择向量数据库
+### 2. 启动服务
+
+初次体验可保留 `OPENROUTER_API_KEY` 和 `DASHSCOPE_API_KEY` 为空，先使用工作台的「免计费审图示例」。需要真实生成时配置相应模型凭证，使用参考商品向量检索时配置 DashScope 和下列任一向量数据库。
+
+Windows PowerShell 在项目目录执行启动及诊断命令。使用本地 Milvus 时，先按下方配置地址，再给启动命令加上 `-LocalMilvus`。
+
+```powershell
+powershell -NoProfile -File scripts/mediaforge.ps1 -Action Start
+powershell -NoProfile -File scripts/mediaforge.ps1 -Action Diagnose
+```
+
+Bash 环境下，首次体验和 Zilliz Cloud 使用以下命令。构建会从固定版本的社区版源码生成 MinIO 服务端和初始化工具。
+
+```bash
+docker compose build
+docker compose up -d --no-build
+```
 
 #### 方案 A：Zilliz Cloud
 
@@ -176,12 +192,6 @@ MILVUS_URI=https://your-cluster-endpoint
 MILVUS_TOKEN=your-zilliz-cloud-token
 MILVUS_DB_NAME=default
 MILVUS_COLLECTION=mediaforge
-```
-
-Zilliz Cloud 模式不启动本地 Milvus 和 etcd：
-
-```bash
-docker compose up -d --build
 ```
 
 #### 方案 B：本地 Milvus
@@ -198,7 +208,8 @@ MILVUS_COLLECTION=mediaforge
 启用 `local-milvus` profile，一次启动完整服务：
 
 ```bash
-docker compose --profile local-milvus up -d --build
+docker compose --profile local-milvus build
+docker compose --profile local-milvus up -d --no-build
 ```
 
 本地 Milvus 模式会额外启动 `milvus` 和它的元数据依赖 `etcd`。MinIO 同时负责 MediaForge 图片文件和 Milvus 对象数据。
@@ -247,13 +258,15 @@ docker compose restart api celery-worker celery-beat frontend
 docker compose down
 
 # 拉取代码更新后重新构建
-docker compose up -d --build
+docker compose build
+docker compose up -d --no-build
 ```
 
 本地 Milvus 模式执行运维命令时，需要继续带上 profile：
 
 ```bash
-docker compose --profile local-milvus up -d --build
+docker compose --profile local-milvus build
+docker compose --profile local-milvus up -d --no-build
 docker compose --profile local-milvus down
 ```
 
@@ -287,7 +300,8 @@ docker compose --profile local-milvus down -v
 本地开发可以只用 Docker 启动基础设施，再直接运行前后端源码：
 
 ```bash
-docker compose up -d postgres redis redis-broker minio minio-init etcd milvus
+docker compose --profile local-milvus build minio
+docker compose --profile local-milvus up -d --no-build postgres redis redis-broker minio minio-init etcd milvus
 uv sync --frozen
 uv run alembic upgrade head
 ```

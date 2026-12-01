@@ -3,7 +3,13 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from uuid import uuid4
 
-from mediaforge.models.amazon_script_tools import CostLine, FbaInput, FbaResult, RateSource
+from mediaforge.models.amazon_script_tools import (
+    CostLine,
+    FbaInput,
+    FbaResult,
+    RateEvidence,
+    RateSource,
+)
 
 D = Decimal
 PRICING = "https://sell.amazon.com/pricing"
@@ -40,7 +46,7 @@ def currency_round(value: Decimal) -> Decimal:
     return value.quantize(D("0.01"), rounding=ROUND_HALF_UP)
 
 
-def covers(source: RateSource, day: date) -> bool:
+def covers(source: RateEvidence, day: date) -> bool:
     return source.effective_from <= day <= source.effective_to
 
 

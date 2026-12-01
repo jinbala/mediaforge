@@ -5,6 +5,7 @@ import json
 import re
 import uuid
 from abc import ABC, abstractmethod
+from datetime import UTC, datetime
 
 from loguru import logger
 from pydantic import BaseModel, Field
@@ -16,17 +17,20 @@ from mediaforge.models.job import (
     ReferenceCandidate,
     SkuInput,
 )
+from mediaforge.observability.cost_tracker import CostTracker
 from mediaforge.rag.vector_store import VectorStore
 from mediaforge.storage import get_storage
 from mediaforge.workers.base import WorkerResult
 from mediaforge.workers.compliance.checker import ComplianceChecker
 from mediaforge.workers.image.amazon_reference import load_amazon_reference
+from mediaforge.workers.openrouter_client import ImageSourceError, OpenRouterClient
 from mediaforge.workers.platform_rules import (
     aspect_ratio_for as aspect_ratio_for,
 )
 from mediaforge.workers.platform_rules import (
     audit_instruction,
     get_platform_rule,
+    platform_rule_version,
 )
 
 
@@ -351,8 +355,6 @@ class BaseImageWorker(ABC):
         schema: type[BaseModel],
     ) -> dict:
         from mediaforge.config import get_settings
-        from mediaforge.workers.openrouter_client import OpenRouterClient
-
         content: list[dict] = []
         for label, source in images:
             content.append({"type": "text", "text": label})
@@ -440,11 +442,12 @@ class BaseImageWorker(ABC):
         platform: str,
         aspect_ratio: str,
         image_size: str,
-        product_image_path: str,
+        product_image_path: str | bytes,
         ref_image_path: str | bytes | None,
         generated_image: bytes,
         product_attributes: dict | None = None,
         variant: str | None = None,
+        additional_product_images: tuple[tuple[str, bytes], ...] = (),
     ) -> dict:
         deterministic = await asyncio.to_thread(
             self._check_image_properties,
@@ -460,9 +463,11 @@ class BaseImageWorker(ABC):
             ),
             self.client.model_name(self.model),
         )
-        images: list[tuple[str, str | bytes]] = [
+        source_images: list[tuple[str, str | bytes]] = [
             ("SOURCE PRODUCT IMAGE", product_image_path),
+            *((f"SUPPLEMENTAL PRODUCT IMAGE ({role})", path) for role, path in additional_product_images),
         ]
+        images = list(source_images)
         if ref_image_path:
             images.append(("STYLE REFERENCE IMAGE", ref_image_path))
         images.append(("GENERATED IMAGE", generated_image))
@@ -514,6 +519,8 @@ class BaseImageWorker(ABC):
                 "the same product as the SOURCE PRODUCT IMAGE; the style reference may influence "
                 "only composition, lighting, background and mood. Score 0-100 for "
                 "product_consistency, visual_quality and platform_compliance. "
+                "When supplemental product photos are provided, use them to verify visible details. "
+                "Judge the intended view against the primary source; hidden details need not appear. "
                 f"Output type is '{self.output_type}', platform is '{platform}', requested aspect "
                 f"ratio is '{aspect_ratio}', presentation mode is '{presentation_mode}'. "
                 f"Score intent_adherence 0-100 against this required visual role: {intent_instruction} "
@@ -541,10 +548,7 @@ class BaseImageWorker(ABC):
         intent_score = int(audit.get("intent_adherence", 0))
         if 80 <= product_score < 85:
             focused_review = await self._vision_audit(
-                [
-                    ("SOURCE PRODUCT IMAGE", product_image_path),
-                    ("GENERATED IMAGE", generated_image),
-                ],
+                [*source_images, ("GENERATED IMAGE", generated_image)],
                 (
                     "Independently recheck only whether the GENERATED IMAGE preserves the same "
                     "sellable product as the SOURCE PRODUCT IMAGE. Ignore background, lighting, "
@@ -714,11 +718,36 @@ class BaseImageWorker(ABC):
             context.product_attributes = await self._analyze_garment_structure(
                 sku, product_image_path
             )
-        if not matches or sku.reference_mode == "none" or not self.vector_store:
+        if not matches or sku.reference_mode == "none":
             return context
 
         candidates = []
-        if sku.reference_mode == "specified" and sku.ref_sku_id:
+        if sku.reference_mode == "specified" and sku.ref_product_id:
+            from uuid import UUID
+
+            from mediaforge.db.product_catalog import find_visible_products
+
+            try:
+                records = await find_visible_products(UUID(tenant_id), document_id=sku.ref_product_id)
+                if records:
+                    row = records[0]
+                    cover_url = row["image_url"]
+                    requested_url = sku.ref_image_url
+                    reference_url = cover_url if requested_url is None else requested_url
+                    if reference_url and (
+                        requested_url is None
+                        or reference_url in (cover_url, *(row.get("gallery_image_urls") or []))
+                    ):
+                        candidates = [ReferenceCandidate(
+                            product_id=row["document_id"], image_url=reference_url,
+                            metadata={"sku_code": row["sku_code"], "category": row["category"],
+                                      "source_updated_at": row["updated_at"].isoformat()},
+                        )]
+                        context.retrieval_mode = "specified"
+                        context.retrieval_routes = ["catalog_document_id"]
+            except Exception:
+                logger.warning("Specified catalog lookup unavailable for {}", sku.sku_id)
+        elif sku.reference_mode == "specified" and sku.ref_sku_id and self.vector_store:
             try:
                 selected = await self.vector_store.get_by_product_id(
                     sku.ref_sku_id, tenant_id=tenant_id
@@ -729,6 +758,15 @@ class BaseImageWorker(ABC):
                     context.retrieval_routes = ["scalar_product_id"]
             except Exception as exc:
                 logger.warning("Specified reference lookup failed for {}: {}", sku.sku_id, exc)
+
+        if not candidates and sku.reference_mode == "specified":
+            context.reference_warning = "指定参考已不可用，请重新选择参考商品"
+            if sku.reference_fallback == "strict":
+                return context
+            context.reference_warning += "，已按设置尝试自动替代"
+        if not candidates and not self.vector_store:
+            context.reference_warning = "；".join(filter(None, (context.reference_warning, "自动参考检索不可用，继续使用自有商品图")))
+            return context
 
         if not candidates:
             settings = get_settings()
@@ -823,9 +861,8 @@ class BaseImageWorker(ABC):
                 logger.warning("Hybrid reference preparation failed for {}: {}", sku.sku_id, exc)
             finally:
                 await embed_client.aclose()
+            candidates = candidates[: settings.bestseller_style_reference_count]
 
-        settings = get_settings()
-        candidates = candidates[: settings.bestseller_style_reference_count]
         context.reference_candidates = [
             ReferenceCandidate(
                 product_id=item.product_id,
@@ -837,6 +874,8 @@ class BaseImageWorker(ABC):
             if item.image_url
         ]
         if not context.reference_candidates:
+            if context.reference_warning:
+                context.reference_warning += "，未找到可用替代参考"
             return context
 
         selected = context.reference_candidates[0]
@@ -904,7 +943,6 @@ class BaseImageWorker(ABC):
     ) -> str | None:
         try:
             from mediaforge.config import get_settings
-            from mediaforge.workers.openrouter_client import OpenRouterClient
 
             settings = get_settings()
             content: list[dict] = []
@@ -1017,6 +1055,17 @@ class BaseImageWorker(ABC):
                 file_path=existing["file_path"],
             )
 
+        roles = sku.product_photo_roles(f"{self.output_type}:{asset_platform}")
+        product_photos = [(role, sku.product_photos[role]) for role in roles] or [("cover", sku.product_image_url)]
+        photo_role, photo_url = product_photos[0]
+        if roles:
+            product_image_path = photo_url
+            prompt += (
+                f"\nThe primary product photograph shows the {photo_role} view. Match its color and visible details. "
+                "Use this view of the product in the final shot, with the required framing for the slot."
+            )
+        if sku.color_variant.strip():
+            prompt += f"\nPreserve the selected color variant: {sku.color_variant.strip()}."
         checker = ComplianceChecker()
         storage = get_storage()
         sku_context = sku.model_dump()
@@ -1042,6 +1091,11 @@ class BaseImageWorker(ABC):
                 prompt += f"\nShot-specific direction: {amazon_reference.direction.strip()}"
         if self.repair_instruction:
             prompt += f"\nAdditional product image composition requirements: {self.repair_instruction}"
+        if sku.must_preserve.strip():
+            prompt += (
+                "\nPreserve the following source-visible product details exactly: "
+                f"{sku.must_preserve.strip()}"
+            )
         compliance = checker.check(sku_context, prompt)
         if generation_mode == "strict":
             compliance.modified_prompt += (
@@ -1104,17 +1158,74 @@ class BaseImageWorker(ABC):
                 error=f"商品原图与商品信息不一致: {input_reason}",
             )
         saved_path: str | None = None
+        attempt = None
+        if generation_context is not None:
+            selected_reference = next(
+                (candidate for candidate in generation_context.reference_candidates
+                 if candidate.product_id == generation_context.selected_reference_id),
+                None,
+            )
+            model_id = self.client.model_name(self.model)
+            provider = getattr(self.client, "image_provider", None)
+            rate = None
+            if not provider or provider.model_alias != self.model:
+                rate = CostTracker.MODEL_RATES.get(model_id, {}).get("per_image")
+            attempt = {
+                "started_at": datetime.now(UTC).isoformat(),
+                "output_type": self.output_type,
+                "platform": asset_platform,
+                "generation_mode": generation_mode,
+                "model_alias": self.model,
+                "model_id": model_id,
+                "router": type(self.client).__name__,
+                "aspect_ratio": aspect_ratio,
+                "image_size": sku.image_size,
+                "product_id": sku.source_product_id,
+                "product_image_url": photo_url,
+                "product_photo_role": photo_role,
+                "product_input_photos": [{"role": role, "url": url} for role, url in product_photos],
+                "color_variant": sku.color_variant,
+                "reference_id": generation_context.selected_reference_id,
+                "reference_image_url": (
+                    amazon_reference.image_url if amazon_reference
+                    else selected_reference.image_url if selected_reference else None
+                ),
+                "reference_version": selected_reference.metadata.get("updated_at") if selected_reference else None,
+                "rules_version": platform_rule_version(platform),
+                "image_calls": 0,
+                "estimated_unit_usd": rate,
+                "prompt": compliance.modified_prompt,
+            }
+            generation_context.image_attempts.append(attempt)
         try:
+            strict_catalog_image = (
+                self.output_type == "main_image" and platform.lower() == "amazon"
+            ) or self.output_type == "pdd_white_background"
+            use_staged_scene = generation_mode == "staged" and not strict_catalog_image
+            primary_image: str | bytes | None = product_image_path
+            photos_to_load = product_photos if roles else []
+            if use_staged_scene and not roles and product_image_path:
+                photos_to_load = [("cover", product_image_path)]
+            loaded_photos: list[tuple[str, bytes]] = []
+            for role, path in photos_to_load:
+                try:
+                    loaded_photos.append((role, await OpenRouterClient.load_image_source(path)))
+                except ImageSourceError as exc:
+                    label = {"cover": "封面", "front": "正面", "back": "背面", "detail": "细节"}[role]
+                    raise ValueError(
+                        f"商品原图不可用：{label}照片无法读取。恢复原图后可补生成，"
+                        "更换照片可使用「沿用配置再次生成」。"
+                    ) from exc
+            if loaded_photos:
+                primary_image = loaded_photos[0][1]
+            additional_product_images = tuple(loaded_photos[1:])
             # 只下载一次，生成与审核都使用这一份图片字节，避免访问会跳转的外部 URL。
             shot_reference = (
                 await load_amazon_reference(amazon_reference.image_url)
                 if amazon_reference else ref_image_path
             )
             effective_ref = shot_reference
-            strict_catalog_image = (
-                self.output_type == "main_image" and platform.lower() == "amazon"
-            ) or self.output_type == "pdd_white_background"
-            if generation_mode == "staged" and not strict_catalog_image:
+            if use_staged_scene:
                 stage_prompt = (
                     "Create a photorealistic e-commerce scene and natural model pose suitable "
                     f"for a {sku.product_name}. Establish the background, lighting, framing and "
@@ -1122,6 +1233,8 @@ class BaseImageWorker(ABC):
                     "garment/product area clear for an exact product fusion in the next step. "
                     f"Final composition guidance: {compliance.modified_prompt}"
                 )
+                if attempt is not None:
+                    attempt["image_calls"] += 1
                 effective_ref = await self.client.generate_image(
                     prompt=stage_prompt,
                     model=self.model,
@@ -1130,13 +1243,16 @@ class BaseImageWorker(ABC):
                     product_image_path=None,
                     ref_image_path=shot_reference,
                 )
+            if attempt is not None:
+                attempt["image_calls"] += 1
             image_bytes = await self.client.generate_image(
                 prompt=compliance.modified_prompt,
                 model=self.model,
                 size=sku.image_size,
                 aspect_ratio=aspect_ratio,
-                product_image_path=product_image_path,
+                product_image_path=primary_image,
                 ref_image_path=effective_ref,
+                additional_product_images=additional_product_images,
             )
             storage_image_bytes = await asyncio.to_thread(
                 self._prepare_storage_image, image_bytes
@@ -1151,18 +1267,21 @@ class BaseImageWorker(ABC):
             saved_path = await storage.save_asset(
                 tenant_id, job_id, asset_id, storage_image_bytes, ext="png"
             )
+            if attempt is not None:
+                attempt["file_path"] = saved_path
             quality = await self._validate_generated_image(
                 sku=sku,
                 platform=platform,
                 aspect_ratio=aspect_ratio,
                 image_size=sku.image_size,
-                product_image_path=product_image_path,
+                product_image_path=primary_image,
                 ref_image_path=shot_reference,
                 generated_image=image_bytes,
                 product_attributes=(
                     generation_context.product_attributes if generation_context else None
                 ),
                 variant=variant,
+                additional_product_images=additional_product_images,
             )
             export_checks = self._storage_image_checks(storage_image_bytes)
             quality["export_checks"] = export_checks
@@ -1179,6 +1298,7 @@ class BaseImageWorker(ABC):
                         "output_type": self.output_type,
                         "model": self.client.model_name(self.model),
                         "generation_mode": generation_mode,
+                        "checked_at": datetime.now(UTC).isoformat(),
                         **quality,
                     }
                 )

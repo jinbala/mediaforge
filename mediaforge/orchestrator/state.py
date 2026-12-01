@@ -21,4 +21,5 @@ class JobState(TypedDict):
     generation_mode: Literal["standard", "strict", "staged"]
     retry_count: int
     image_repair: NotRequired[dict]
+    quality_retry_outputs: NotRequired[dict[str, list[str]]]
     status: Literal["running", "done", "partial_fail", "failed"]

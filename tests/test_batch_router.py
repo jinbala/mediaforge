@@ -47,3 +47,15 @@ def test_submit_batch_with_invalid_sku():
         },
     )
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize("route", ["quote", "submit"])
+@pytest.mark.parametrize("platforms", [None, []])
+def test_batch_requires_explicit_platforms(route, platforms):
+    sku = dict(_VALID_SKU)
+    sku.pop("target_platforms")
+    if platforms is not None:
+        sku["target_platforms"] = platforms
+    response = TestClient(app).post(f"/api/v1/batch/{route}", headers={"X-Api-Key": "test-api-key-pro"},
+                                    json={"skus": [sku]})
+    assert response.status_code == 422 and "target_platforms" in response.text

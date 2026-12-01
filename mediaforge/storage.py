@@ -58,6 +58,10 @@ class MinioStorage:
         base = self.public_base_url or "/api/v1/files"
         return f"{base}/{key}"
 
+    async def check_bucket(self) -> None:
+        async with self._client() as client:
+            await client.head_bucket(Bucket=self.bucket)
+
     @classmethod
     def content_type_for_key(cls, key: str) -> str:
         return cls._content_type(key.rsplit(".", 1)[-1] if "." in key else "")
@@ -136,11 +140,13 @@ class MinioStorage:
         ext: str,
         *,
         gallery_photo: bool = False,
+        immutable_cover: bool = False,
     ) -> str:
         clean_ext = ext.lower().lstrip(".")
-        if gallery_photo:
+        if gallery_photo or immutable_cover:
             digest = sha256(data).hexdigest()
-            key = f"rag/products/{scope}/{product_id}/gallery/{digest}.{clean_ext}"
+            folder = "gallery" if gallery_photo else "cover"
+            key = f"rag/products/{scope}/{product_id}/{folder}/{digest}.{clean_ext}"
         else:
             key = f"rag/products/{scope}/{product_id}.{clean_ext}"
         return await self._put(key, data, clean_ext)

@@ -16,11 +16,12 @@ from langchain_core.messages import (
     ToolMessage,
 )
 from loguru import logger
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from mediaforge.config import get_settings
-from mediaforge.gateway.dependencies import get_current_principal
+from mediaforge.gateway.dependencies import check_role, get_current_principal
 from mediaforge.gateway.middleware.rate_limit import limiter
+from mediaforge.models.job import BatchSubmitPayload
 from mediaforge.models.tenant import Tenant
 from mediaforge.models.user import User
 from mediaforge.observability.cost_tracker import CostTracker
@@ -1122,6 +1123,87 @@ async def record_agent_feedback(
     return {"ok": True}
 
 
+async def _prepare_confirmation(
+    payload: AgentConfirmPayload, principal: tuple[User, Tenant], *, require_active: bool = True,
+):
+    from mediaforge.db.redis_client import get_redis
+    from mediaforge.workers.platform_rules import infer_market
+
+    user, tenant = principal
+    tenant_id = str(tenant.tenant_id)
+    user_id = str(user.user_id)
+    redis = await get_redis()
+    raw = await redis.get(f"agent:confirmation:{tenant_id}:{user_id}:{payload.confirmation_id}")
+    if raw is None:
+        raise HTTPException(status_code=404, detail="确认信息已失效，请重新准备任务")
+
+    pending = json.loads(raw)
+    if pending.get("tenant_id") != tenant_id or pending.get("user_id") != user_id:
+        raise HTTPException(status_code=404, detail="确认信息不存在")
+    if require_active and pending.get("expires_at", float("inf")) <= datetime.now(timezone.utc).timestamp():
+        raise HTTPException(status_code=409, detail="确认已过期，请转为创作草稿后重新提交")
+    pending_payload = pending["payload"]
+    if not pending_payload.get("skus"):
+        raise HTTPException(status_code=400, detail="确认信息缺少商品配置")
+    shared = payload.model_dump(exclude_none=True, exclude={"confirmation_id", "reference_mode", "image_model"})
+    if payload.target_platforms is not None:
+        shared["market"] = infer_market(payload.target_platforms).upper()
+    if payload.style_hint is not None:
+        shared["style_hint"] = payload.style_hint.strip() or None
+    for sku_payload in pending_payload["skus"]:
+        sku_payload.update(shared)
+        if payload.reference_mode == "none":
+            sku_payload.update(reference_mode="none", ref_sku_id=None, ref_product_id=None)
+        elif payload.reference_mode == "specified" and sku_payload.get("ref_sku_id"):
+            sku_payload["reference_mode"] = "specified"
+        if (
+            "pdd_white_background" in sku_payload.get("output_types", [])
+            and "pinduoduo" not in sku_payload.get("target_platforms", [])
+        ):
+            raise HTTPException(status_code=422, detail="拼多多白底图只能用于拼多多平台")
+    if payload.image_model is not None:
+        pending_payload["image_model"] = payload.image_model
+    try:
+        return pending, BatchSubmitPayload.model_validate(pending_payload)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="确认内容无效，请核对商品和图位配置") from exc
+
+
+@router.post("/confirm/preview")
+@limiter.limit("30/minute")
+async def preview_generation_confirmation(
+    request: Request,
+    payload: AgentConfirmPayload,
+    principal: tuple[User, Tenant] = Depends(get_current_principal),
+):
+    from mediaforge.db.engine import get_engine
+    from mediaforge.db.job_store import JobStore
+    from mediaforge.db.redis_client import get_redis
+    from mediaforge.orchestrator.dispatcher import quote_generation
+
+    check_role(principal[0], "admin", "operator")
+    _, batch = await _prepare_confirmation(payload, principal, require_active=False)
+    quote = await quote_generation(JobStore(get_engine(), await get_redis()), principal[1], batch)
+    return {"batch": batch, "quote": quote}
+
+
+@router.get("/confirm/{confirmation_id}")
+async def get_confirmation_receipt(
+    confirmation_id: uuid.UUID,
+    principal: tuple[User, Tenant] = Depends(get_current_principal),
+):
+    from mediaforge.db.engine import get_engine
+    from mediaforge.db.job_store import JobStore
+    from mediaforge.db.redis_client import get_redis
+
+    user, tenant = principal
+    store = JobStore(get_engine(), await get_redis())
+    job = await store.get_job_by_idempotency(str(tenant.tenant_id), str(confirmation_id))
+    if job is None or job["created_by"] != user.user_id or job["source"] != "agent":
+        raise HTTPException(status_code=404, detail="暂未查到提交回执")
+    return {"job_id": str(job["job_id"]), "status": str(job["status"]), "duplicate": True}
+
+
 @router.post("/confirm")
 @limiter.limit("10/minute")
 async def confirm_generation(
@@ -1129,77 +1211,32 @@ async def confirm_generation(
     payload: AgentConfirmPayload,
     principal: tuple[User, Tenant] = Depends(get_current_principal),
 ):
-    """Consume a pending confirmation and create one idempotent paid job."""
+    """Keep configuration recoverable and use the durable job to deduplicate confirmation."""
     from mediaforge.db.audit_store import audit
     from mediaforge.db.engine import get_engine
     from mediaforge.db.job_store import JobStore
     from mediaforge.db.redis_client import get_redis
-    from mediaforge.models.job import BatchSubmitPayload
     from mediaforge.orchestrator.dispatcher import dispatch_generation_job
 
     user, tenant = principal
-    tenant_id = str(tenant.tenant_id)
-    user_id = str(user.user_id)
+    check_role(user, "admin", "operator")
+    tenant_id, user_id = str(tenant.tenant_id), str(user.user_id)
     confirmation_id = str(payload.confirmation_id)
     redis = await get_redis()
     store = JobStore(get_engine(), redis)
-    key = f"agent:confirmation:{tenant_id}:{user_id}:{confirmation_id}"
-    raw = await redis.execute_command("GETDEL", key)
-    if raw is None:
-        existing = await store.get_job_by_idempotency(tenant_id, confirmation_id)
-        if existing:
-            job_id = str(existing["job_id"])
-            return JSONResponse(
-                status_code=200,
-                content={"job_id": job_id, "status": str(existing["status"]), "duplicate": True},
-            )
-        raise HTTPException(status_code=404, detail="确认信息已失效，请重新准备任务")
-
-    pending = json.loads(raw)
-    if pending.get("tenant_id") != tenant_id or pending.get("user_id") != user_id:
-        raise HTTPException(status_code=404, detail="确认信息不存在")
-    pending_payload = pending["payload"]
-    if not pending_payload.get("skus"):
-        raise HTTPException(status_code=400, detail="确认信息缺少商品配置")
-    sku_payload = pending_payload["skus"][0]
-    if payload.target_platforms is not None:
-        from mediaforge.workers.platform_rules import infer_market
-
-        sku_payload["target_platforms"] = payload.target_platforms
-        sku_payload["market"] = infer_market(payload.target_platforms).upper()
-    if payload.output_types is not None:
-        sku_payload["output_types"] = payload.output_types
-    if payload.presentation_mode is not None:
-        sku_payload["presentation_mode"] = payload.presentation_mode
-    if payload.model_preference is not None:
-        sku_payload["model_preference"] = payload.model_preference
-    if payload.style_hint is not None:
-        sku_payload["style_hint"] = payload.style_hint.strip() or None
-    if payload.aspect_ratio is not None:
-        sku_payload["aspect_ratio"] = payload.aspect_ratio
-    if payload.image_size is not None:
-        sku_payload["image_size"] = payload.image_size
-    if payload.image_model is not None:
-        pending_payload["image_model"] = payload.image_model
-    if payload.reference_mode == "none":
-        sku_payload["reference_mode"] = "none"
-        sku_payload["ref_sku_id"] = None
-    elif payload.reference_mode == "specified" and sku_payload.get("ref_sku_id"):
-        sku_payload["reference_mode"] = "specified"
-    if (
-        "pdd_white_background" in sku_payload.get("output_types", [])
-        and "pinduoduo" not in sku_payload.get("target_platforms", [])
-    ):
-        raise HTTPException(status_code=422, detail="拼多多白底图只能用于拼多多平台")
-    batch_payload = BatchSubmitPayload.model_validate(pending_payload)
-    job_id = await dispatch_generation_job(
-        tenant,
-        batch_payload,
-        store,
-        idempotency_key=confirmation_id,
-        created_by=user_id,
-        source="agent",
-    )
+    existing = await store.get_job_by_idempotency(tenant_id, confirmation_id)
+    if existing is not None:
+        if existing["created_by"] != user.user_id or existing["source"] != "agent":
+            raise HTTPException(status_code=404, detail="确认信息不存在")
+        return {"job_id": str(existing["job_id"]), "status": str(existing["status"]), "duplicate": True}
+    pending, batch_payload = await _prepare_confirmation(payload, principal)
+    try:
+        job_id = await dispatch_generation_job(
+            tenant, batch_payload, store, idempotency_key=confirmation_id,
+            created_by=user_id, source="agent",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     from sqlalchemy import select, update
 
     from mediaforge.db.tables import AgentSessionTable

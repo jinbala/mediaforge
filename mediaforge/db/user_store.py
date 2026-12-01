@@ -28,6 +28,7 @@ def _row_to_user(row) -> User:
         display_name=row["display_name"],
         email_verified_at=row["email_verified_at"],
         status=row["status"],
+        role=row["role"],
         created_at=row["created_at"],
     )
 

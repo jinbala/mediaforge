@@ -17,11 +17,16 @@ from mediaforge.db.image_provider import (
     list_provider_profiles,
     lock_provider_settings,
 )
-from mediaforge.db.tables import TenantImageProviderTable
-from mediaforge.gateway.dependencies import get_tenant_only
-from mediaforge.models.job import ImageModelAlias
+from mediaforge.db.tables import TenantImageProviderTable, now_utc
+from mediaforge.gateway.dependencies import get_admin_tenant
+from mediaforge.models.job import ImageAspectRatio, ImageModelAlias
 from mediaforge.models.tenant import Tenant
-from mediaforge.workers.openrouter_client import get_image_models
+from mediaforge.workers.openrouter_client import (
+    IMAGE_QUALITY_BY_SIZE,
+    get_image_models,
+    image_size_parameter,
+    openai_image_geometry,
+)
 from mediaforge.workers.provider_http import (
     ProviderAddressError,
     PublicProviderTransport,
@@ -67,6 +72,53 @@ class ProviderProfileInput(ProviderSettingsInput):
 
 class ProviderModelListInput(ProviderConnectionInput):
     provider_id: UUID | None = None
+    model_id: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] = ""
+    aspect_ratio: ImageAspectRatio = "1:1"
+
+
+def _declared_support(values: object, requested: str) -> bool | None:
+    if isinstance(values, list) and all(isinstance(value, str) for value in values):
+        return requested in values
+    return None
+
+
+def _model_capabilities(model: dict | None, body: ProviderModelListInput) -> dict:
+    if model is None:
+        return {"listed": False}
+
+    parameters = model.get("supported_parameters")
+    parameters = parameters if isinstance(parameters, dict) else {}
+
+    def supported_values(parameter: str, field: str):
+        declaration = parameters.get(parameter)
+        if isinstance(declaration, dict) and declaration.get("type") == "enum":
+            return declaration.get("values")
+        return model.get(field)
+
+    parameter = image_size_parameter(body.api_format, body.model_id)
+    options = IMAGE_QUALITY_BY_SIZE if parameter == "quality" else {size: size for size in IMAGE_QUALITY_BY_SIZE}
+    tiers = supported_values(parameter, "supported_qualities" if parameter == "quality" else "supported_resolutions")
+    if body.api_format == "openai":
+        _, _, dimensions, _ = openai_image_geometry(body.aspect_ratio)
+        shape_support = _declared_support(supported_values("size", "supported_sizes"), dimensions)
+    else:
+        dimensions = None
+        shape_support = _declared_support(supported_values("aspect_ratio", "supported_aspect_ratios"), body.aspect_ratio)
+
+    references = model.get("supports_reference_images")
+    if not isinstance(references, bool):
+        architecture = model.get("architecture")
+        modalities = architecture.get("input_modalities") if isinstance(architecture, dict) else None
+        references = _declared_support(modalities, "image") if body.api_format == "openrouter" else None
+
+    return {
+        "listed": True,
+        "tier_parameter": parameter,
+        "tiers": {size: _declared_support(tiers, value) for size, value in options.items()},
+        "requested_dimensions": dimensions,
+        "shape_supported": shape_support,
+        "reference_images": references,
+    }
 
 
 def _connection_url(body: ProviderConnectionInput) -> httpx.URL:
@@ -108,6 +160,15 @@ def _find_profile(profiles: list[TenantImageProviderTable], provider_id: UUID) -
 
 
 def _view(tenant: Tenant, profiles: list[TenantImageProviderTable]):
+    settings = get_settings()
+    active = _active_profile(profiles)
+    key_state = "missing" if not settings.openrouter_api_key else "configured"
+    if active:
+        try:
+            decrypt_api_key(active)
+            key_state = "configured"
+        except RuntimeError:
+            key_state = "invalid"
     connections = [
         {
             "provider_id": provider.provider_id,
@@ -117,12 +178,22 @@ def _view(tenant: Tenant, profiles: list[TenantImageProviderTable]):
             "api_format": provider.api_format,
             "model_alias": provider.model_alias,
             "model_id": provider.model_id,
+            "effective_at": provider.effective_at,
         }
         for provider in profiles
     ]
     return {
         "connection": next((connection for connection in connections if connection["is_active"]), None),
         "profiles": connections,
+        "diagnostics": {
+            "image_config": key_state,
+            "system_image_configured": bool(settings.openrouter_api_key),
+            "image_format": active.api_format if active else settings.openrouter_api_format,
+            "assistant_model": settings.agent_model,
+            "quality_model": settings.quality_model,
+            "text_model_configured": bool(settings.openrouter_api_key),
+            "vector_configured": bool(settings.milvus_uri and settings.dashscope_api_key),
+        },
         "models": [
             {"alias": alias, "model_id": model_id}
             for alias, model_id in get_image_models().items()
@@ -131,7 +202,7 @@ def _view(tenant: Tenant, profiles: list[TenantImageProviderTable]):
     }
 
 
-async def _settings_tenant(request: Request, tenant: Tenant = Depends(get_tenant_only)) -> Tenant:
+async def _settings_tenant(request: Request, tenant: Tenant = Depends(get_admin_tenant)) -> Tenant:
     if not (request.cookies.get(get_settings().cookie_access_name) or request.headers.get("Authorization")):
         raise HTTPException(403, "请登录后管理图片生成服务")
     return tenant
@@ -190,12 +261,15 @@ async def list_provider_models(body: ProviderModelListInput, tenant: Tenant = De
         payload = None
     if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
         raise HTTPException(502, "中转服务未返回兼容的模型列表，请核对 API 根地址和接口协议")
-    ids = {
-        item["id"] for item in payload["data"]
+    models = {
+        item["id"]: item for item in payload["data"]
         if isinstance(item, dict) and isinstance(item.get("id"), str)
         and 0 < len(item["id"]) <= 200 and secret not in item["id"]
     }
-    return {"model_ids": sorted(ids)}
+    result = {"model_ids": sorted(models)}
+    if body.model_id:
+        result["capabilities"] = _model_capabilities(models.get(body.model_id), body)
+    return result
 
 
 def _check_model(tenant: Tenant, alias: str) -> None:
@@ -251,6 +325,8 @@ async def _save_provider(
                 provider.encrypted_api_key = encrypt_api_key(tenant.tenant_id, key)
             except RuntimeError as exc:
                 raise HTTPException(503, str(exc)) from None
+        if provider.is_active:
+            provider.effective_at = now_utc()
         await session.flush()
         return _view(tenant, profiles)
 
@@ -284,6 +360,7 @@ async def activate_profile(provider_id: UUID, tenant: Tenant = Depends(_settings
                 current.is_active = False
                 await session.flush()
             provider.is_active = True
+            provider.effective_at = now_utc()
         return _view(tenant, profiles)
 
 

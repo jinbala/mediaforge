@@ -13,6 +13,7 @@ export type AmazonImageRole = 'main' | 'scene' | 'feature' | 'closeup'
 export type AmazonImageReferences = Partial<Record<AmazonImageRole, { image_url: string; direction: string }>>
 
 export type Job = {
+  control_state?: 'active' | 'paused' | 'cancelled'
   job_id: string
   status: JobStatus
   total_skus: number
@@ -20,6 +21,16 @@ export type Job = {
   platforms: string[]
   created_at: string | null
 }
+
+export type ImageQuote = {
+  maximum_image_calls: number
+  maximum_output_audits: number
+  minimum_usd: number | null
+  maximum_usd: number | null
+}
+
+export type ProductPhotoRole = 'front' | 'back' | 'detail'
+export type ProductPhotoSelection = ProductPhotoRole | ProductPhotoRole[]
 
 export type SkuInput = {
   sku_id: string
@@ -29,6 +40,12 @@ export type SkuInput = {
   target_platforms: string[]
   output_types: OutputType[]
   style_hint: string | null
+  must_preserve?: string
+  product_photos?: Partial<Record<ProductPhotoRole, string>>
+  slot_product_photos?: Record<string, ProductPhotoSelection>
+  skipped_image_slots?: string[]
+  color_variant?: string
+  quality_retries?: 0 | 1
   amazon_image_references?: AmazonImageReferences
   presentation_mode: PresentationMode
   model_preference: ModelPreference
@@ -36,6 +53,11 @@ export type SkuInput = {
   aspect_ratio: AspectRatio
   image_size: ImageSize
   reference_mode: ReferenceMode
+  reference_fallback?: 'auto' | 'strict'
+  source_product_id?: string | null
+  research_brief_id?: string | null
+  ref_product_id?: string | null
+  ref_image_url?: string | null
   ref_sku_id: string | null
 }
 
@@ -51,6 +73,7 @@ export type Asset = {
   model_used: string
   file_path: string | null
   status: AssetStatus
+  review_decision?: 'revise' | 'approved' | 'discard' | null
   error_msg: string | null
   created_at: string
 }
@@ -64,7 +87,9 @@ export type ReferenceProductSummary = {
 
 export type JobDetail = {
   job_id: string
+  is_demo?: boolean
   status: JobStatus
+  control_state?: 'active' | 'paused' | 'cancelled'
   total_skus: number
   done_skus: number
   input_data: BatchSubmitPayload | null
@@ -90,6 +115,7 @@ export type GenerationContext = {
   retrieval_mode: 'none' | 'specified' | 'hybrid'
   retrieval_query: string
   retrieval_routes: string[]
+  reference_warning?: string | null
   reference_candidates: ReferenceCandidate[]
   selected_reference_id: string | null
   ref_image_path: string | null
@@ -99,6 +125,7 @@ export type GenerationContext = {
   product_attributes: Record<string, unknown>
   prompts: Record<string, string>
   quality_results: Array<Record<string, unknown>>
+  image_attempts?: Array<Record<string, unknown>>
   retry_count: number
   retry_mode: 'none' | 'strict' | 'staged'
 }
@@ -119,4 +146,5 @@ export type BatchSubmitPayload = {
   image_model: ImageModelAlias
   video_model: VideoModelAlias
   priority: Priority
+  max_cost_usd?: number | null
 }

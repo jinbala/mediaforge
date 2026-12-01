@@ -58,17 +58,23 @@ def process_sku(
     settings = get_settings()
     sku_id = str(sku_data["sku_id"])
     repair_id = image_repair["id"] if image_repair else None
+    started = False
     _task_logger.info("Processing job_id=%s sku=%s", job_id, sku_id)
 
     async def _run():
+        nonlocal started
+        store = await _get_store()
+        async with store.execution_lock(job_id, sku_id) as acquired:
+            if not acquired or not await store.start_job_item(job_id, sku_id, repair_id=repair_id):
+                return {"job_id": job_id, "sku_id": sku_id, "status": "skipped"}
+            started = True
+            return await _generate(store)
+
+    async def _generate(store):
         from mediaforge.db.tables import AssetStatus
         from mediaforge.models.job import AssetOutput
         from mediaforge.orchestrator.batch_graph import build_batch_graph
         from mediaforge.orchestrator.state import JobState
-
-        store = await _get_store()
-        if not await store.start_job_item(job_id, sku_id, repair_id=repair_id):
-            return {"job_id": job_id, "sku_id": sku_id, "status": "skipped"}
 
         graph = await build_batch_graph()
         initial = JobState(
@@ -100,8 +106,12 @@ def process_sku(
         context = result.get("generation_context", {})
         if image_repair:
             context["manual_repair_id"] = repair_id
+            context["repair_request"] = image_repair
             context["quality_results"] = (
                 (repair_context.get("quality_results") or []) + (context.get("quality_results") or [])
+            )
+            context["image_attempts"] = (
+                (repair_context.get("image_attempts") or []) + (context.get("image_attempts") or [])
             )
         await store.save_job_item_context(job_id, sku_id, context)
 
@@ -114,7 +124,7 @@ def process_sku(
                 for asset in current_asset_results(await store.get_assets_for_job(job_id, sku_id=sku_id))
             }
         for asset in completed:
-            if image_repair and persisted.get((asset.output_type, asset.platform), {}).get("status") == AssetStatus.success:
+            if image_repair and asset.platform not in image_repair["outputs"].get(asset.output_type, []):
                 continue
             await store.add_asset(
                 job_id=job_id,
@@ -127,6 +137,8 @@ def process_sku(
                 platform=asset.platform,
             )
         for asset in failed:
+            if image_repair and asset.platform not in image_repair["outputs"].get(asset.output_type, []):
+                continue
             previous = persisted.get((asset.output_type, asset.platform), {})
             if previous.get("status") == AssetStatus.failed and previous.get("error_msg") == asset.error and previous.get("file_path") == asset.file_path:
                 continue
@@ -142,8 +154,8 @@ def process_sku(
                 error_msg=asset.error or "unknown",
             )
 
-        if image_repair:
-            progress = await store.complete_image_repair(job_id, sku_id)
+        if repair_id is not None:
+            progress = await store.complete_image_repair(job_id, sku_id, repair_id)
         else:
             progress = await store.complete_job_item(
                 job_id,
@@ -163,8 +175,8 @@ def process_sku(
 
         async def _record_retry(final: bool):
             store = await _get_store()
-            if final and image_repair:
-                await store.complete_image_repair(job_id, sku_id, error_msg=error_message)
+            if final and repair_id is not None:
+                await store.complete_image_repair(job_id, sku_id, repair_id, error_msg=error_message)
             elif final:
                 await store.complete_job_item(
                     job_id,
@@ -179,7 +191,8 @@ def process_sku(
 
         final = self.request.retries >= settings.celery_max_retries
         try:
-            _run_async(_record_retry(final))
+            if started:
+                _run_async(_record_retry(final))
         except Exception:
             _task_logger.exception("Failed to persist retry state job_id=%s sku=%s", job_id, sku_id)
         if not final:

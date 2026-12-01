@@ -18,6 +18,19 @@ def _decimal_or_none(value) -> Decimal | None:
         return None
 
 
+def normalize_product_fields(row: dict) -> dict:
+    return {
+        "category": str(row.get("category", "")).strip(),
+        "style": str(row.get("style", "")).strip(),
+        "color": str(row.get("color", "")).strip(),
+        "material": str(row.get("material", "")).strip(),
+        "season": str(row.get("season", "")).strip(),
+        "description": str(row.get("description", "")).strip(),
+        "sales_count": int(row.get("sales_count") or 0),
+        "price": _decimal_or_none(row.get("price")),
+    }
+
+
 def build_product_record(
     row: dict,
     *,
@@ -38,14 +51,7 @@ def build_product_record(
         "sku_code": str(row["product_id"]).strip(),
         "visibility": visibility,
         "source_type": source_type,
-        "category": str(row.get("category", "")).strip(),
-        "style": str(row.get("style", "")).strip(),
-        "color": str(row.get("color", "")).strip(),
-        "material": str(row.get("material", "")).strip(),
-        "season": str(row.get("season", "")).strip(),
-        "description": str(row.get("description", "")).strip(),
-        "sales_count": int(row.get("sales_count") or 0),
-        "price": _decimal_or_none(row.get("price")),
+        **normalize_product_fields(row),
         "image_url": image_url,
         "gallery_image_urls": gallery_image_urls or [],
         "search_text": search_text,

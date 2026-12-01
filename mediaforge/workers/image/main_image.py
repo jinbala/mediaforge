@@ -35,7 +35,7 @@ class MainImageWorker(BaseImageWorker):
         product_image_path = generation_context.product_image_path
 
         for platform in sku.target_platforms:
-            if not self.includes_output(platform):
+            if f"{self.output_type}:{platform}" in sku.skipped_image_slots or not self.includes_output(platform):
                 continue
             prompt = self._build_prompt(
                 sku,

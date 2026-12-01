@@ -4,6 +4,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
+UserRole = Literal["admin", "operator", "reviewer"]
+
 
 class User(BaseModel):
     user_id: UUID
@@ -12,6 +14,7 @@ class User(BaseModel):
     display_name: str | None = None
     email_verified_at: datetime | None = None
     status: str = "active"
+    role: UserRole = "admin"
     created_at: datetime | None = None
 
 
@@ -23,6 +26,11 @@ class UserPublic(BaseModel):
     email: str
     display_name: str | None = None
     status: str = "active"
+    role: UserRole = "admin"
+
+
+class UserRoleUpdate(BaseModel):
+    role: UserRole
 
 
 def _normalize_email(v: str) -> str:

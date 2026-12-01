@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from mediaforge.config import get_settings
+from mediaforge.models.job import BatchSubmitPayload, generation_slots
 
 
 @dataclass
@@ -63,3 +64,21 @@ class CostTracker:
             )
         except Exception:
             pass
+
+
+def image_cost_estimate(payload: BatchSubmitPayload, model_id: str, *, custom: bool = False) -> dict:
+    slots = 0
+    extra_attempts = 0
+    for sku in payload.skus:
+        planned = len(generation_slots(sku.target_platforms, sku.output_types, sku.skipped_image_slots))
+        slots += planned
+        # A staged retry fabricates a reference and then generates the final output.
+        extra_attempts += planned * sku.quality_retries * 2
+    unit = None if custom else CostTracker.MODEL_RATES.get(model_id, {}).get("per_image")
+    attempts = slots + extra_attempts
+    return {
+        "currency": "USD", "model_id": model_id, "slots": slots, "maximum_image_calls": attempts,
+        "minimum_usd": round(slots * unit, 6) if unit is not None else None,
+        "maximum_usd": round(attempts * unit, 6) if unit is not None else None,
+        "maximum_output_audits": slots + extra_attempts // 2,
+    }

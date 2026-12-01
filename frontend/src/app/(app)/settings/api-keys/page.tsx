@@ -4,7 +4,10 @@ import { useCallback, useEffect, useState } from 'react'
 import { Copy, Key, Loader2, Plus, Trash2 } from 'lucide-react'
 
 import { api } from '@/lib/api'
+import { WorkspaceReadiness } from '@/components/WorkspaceReadiness'
 import { ImageProviderSettings } from '@/components/ImageProviderSettings'
+import { WorkspaceRoles } from '@/components/WorkspaceRoles'
+import { useAuth } from '@/store/auth'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -31,6 +34,12 @@ type ApiKeyInfo = {
 type ApiKeyCreated = ApiKeyInfo & { plaintext_key: string }
 
 export default function ApiKeysPage() {
+  const user = useAuth((state) => state.user)
+  if (!user) return null
+  return (user.role ?? 'admin') === 'admin' ? <AdminSettings /> : <p role="status">模型设置和访问密钥由工作区管理员管理。</p>
+}
+
+function AdminSettings() {
   const [keys, setKeys] = useState<ApiKeyInfo[]>([])
   const [loading, setLoading] = useState(true)
   const [creating, setCreating] = useState(false)
@@ -88,6 +97,8 @@ export default function ApiKeysPage() {
     <div className="space-y-6">
       <h2 className="text-2xl font-bold tracking-tight">设置</h2>
       <ImageProviderSettings />
+      <WorkspaceRoles />
+      <WorkspaceReadiness />
 
       <Card>
         <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 space-y-0">

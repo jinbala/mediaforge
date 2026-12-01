@@ -33,7 +33,7 @@ async function readPreview(url: string, platform: string, local: boolean, signal
 export function ProductLinkImport({ importing, onImportingChange, onAccepted }: {
   importing: boolean
   onImportingChange: (importing: boolean) => void
-  onAccepted: (count: number) => void
+  onAccepted: (count: number, batchId?: string) => void
 }) {
   const [text, setText] = useState('')
   const [readResult, setReadResult] = useState<ReadResult | null>(null)
@@ -138,7 +138,7 @@ export function ProductLinkImport({ importing, onImportingChange, onAccepted }: 
       const result = await api.ingestProducts(catalog, new Map(images.map((image) => [image, image.name])), {
         [productId]: images.map((image) => image.name),
       })
-      onAccepted(result.accepted)
+      onAccepted(result.accepted, result.batch_id)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '商品导入失败，请重试。')
     } finally {

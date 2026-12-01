@@ -32,17 +32,21 @@ class TenantResolver:
         self._tenant_store = TenantStore(self._engine)
         self._user_store = UserStore(self._engine)
 
-    async def resolve_by_jwt(self, user_id: str, tenant_id: str) -> tuple[User, Tenant]:
+    async def resolve_user(self, user_id: str, tenant_id: str) -> User:
         user = await self._user_store.get_by_id(user_id)
         if user is None:
             raise ValueError("User not found")
         if user.status != "active":
             raise ValueError("User is suspended")
+        if str(user.tenant_id) != str(tenant_id):
+            raise ValueError("User/tenant mismatch")
+        return user
+
+    async def resolve_by_jwt(self, user_id: str, tenant_id: str) -> tuple[User, Tenant]:
+        user = await self.resolve_user(user_id, tenant_id)
         tenant = await self._tenant_store.get_by_id(tenant_id)
         if tenant is None:
             raise ValueError("Tenant not found")
-        if user.tenant_id != tenant.tenant_id:
-            raise ValueError("User/tenant mismatch")
         return user, tenant
 
     async def resolve_by_api_key(self, api_key: str) -> tuple[User, Tenant]:
@@ -67,7 +71,7 @@ class TenantResolver:
         # Resolve the creating user if available, otherwise create a synthetic one
         user: User | None = None
         if row.get("created_by"):
-            user = await self._user_store.get_by_id(row["created_by"])
+            user = await self.resolve_user(str(row["created_by"]), str(tenant.tenant_id))
         if user is None:
             user = User(
                 user_id=uuid.UUID(int=0),
@@ -75,6 +79,7 @@ class TenantResolver:
                 email="apikey@mediaforge.local",
                 display_name=row.get("name", "API Key"),
                 status="active",
+                role="operator",
             )
 
         # Fire-and-forget last_used_at update

@@ -7,9 +7,12 @@ import mediaforge.config  # noqa: E402
 mediaforge.config.clear_settings_cache()
 
 import asyncio  # noqa: E402
-from datetime import datetime  # noqa: E402
+from datetime import datetime, timedelta, timezone  # noqa: E402
+from io import BytesIO  # noqa: E402
+import json  # noqa: E402
 from unittest.mock import AsyncMock, Mock  # noqa: E402
-from uuid import UUID  # noqa: E402
+from uuid import UUID, uuid4, uuid5  # noqa: E402
+from zipfile import ZipFile  # noqa: E402
 
 import pytest  # noqa: E402
 import pytest_asyncio  # noqa: E402
@@ -17,19 +20,25 @@ from fakeredis.aioredis import FakeRedis  # noqa: E402
 from fastapi import Depends, HTTPException  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from kombu.exceptions import OperationalError  # noqa: E402
+from PIL import Image  # noqa: E402
+from sqlalchemy import update  # noqa: E402
 from sqlalchemy.ext.asyncio import create_async_engine  # noqa: E402
 
 from mediaforge.db import AssetStatus  # noqa: E402
 from mediaforge.db.job_store import JobStore  # noqa: E402
-from mediaforge.db.tables import Base  # noqa: E402
+from mediaforge.db.tables import Base, JobItemTable  # noqa: E402
 from mediaforge.gateway.dependencies import (  # noqa: E402
     get_job_store,
+    get_current_principal,
+    get_current_user,
     get_tenant_only,
 )
 from mediaforge.gateway.main import app  # noqa: E402
+from mediaforge.gateway.routers import task_review  # noqa: E402
 from mediaforge.models.job import AssetOutput, BatchSubmitPayload, GenerationContext, SkuInput  # noqa: E402
 from mediaforge.models.tenant import Tenant, TenantPlan  # noqa: E402
-from mediaforge.orchestrator import dispatcher  # noqa: E402
+from mediaforge.models.user import User  # noqa: E402
+from mediaforge.orchestrator import dispatcher, onboarding  # noqa: E402
 from mediaforge.orchestrator import nodes, tasks as worker_tasks  # noqa: E402
 from mediaforge.workers.image.base import BaseImageWorker  # noqa: E402
 
@@ -75,6 +84,8 @@ async def client():
         return store
 
     app.dependency_overrides[get_tenant_only] = override_get_tenant_only
+    user = User(user_id=uuid4(), tenant_id=TENANT_ID, email="operator@example.test")
+    app.dependency_overrides[get_current_principal] = lambda: (user, tenant)
     app.dependency_overrides[get_job_store] = override_get_job_store
 
     test_client = TestClient(app)
@@ -137,6 +148,15 @@ async def test_retry_task_reuses_failed_skus_and_deduplicates_requests(client, m
         assert queued.kwargs["queue"] == payload.priority
     assert await store.get_job(original_id) == original
     assert await store.get_assets_for_job(original_id) == original_assets
+    history = client.get(f"/api/v1/tasks/{original_id}/exception-history").json()["items"]
+    assert [(event["action"], event["retry_job_id"]) for event in history] == [("task_retry", retry_id)]
+    assert history[0]["actor_id"] is not None
+    await store.complete_job_item(retry_id, failed.sku_id, completed_assets=1, failed_assets=0)
+    await store.complete_job_item(retry_id, partial.sku_id, completed_assets=0, failed_assets=1)
+    exceptions = client.get("/api/v1/tasks/exceptions").json()["items"]
+    assert [(event["job_id"], event["sku_id"]) for event in exceptions] == [(retry_id, partial.sku_id)]
+    overview = client.get("/api/v1/tasks/overview").json()
+    assert [entry["job_id"] for entry in overview["attention_jobs"]] == [retry_id]
 
 
 @pytest.mark.asyncio
@@ -153,15 +173,216 @@ async def test_retry_task_can_recover_after_queue_publish_failure(client, monkey
     assert first.status_code == 202
     retry_id = first.json()["job_id"]
     retry = await store.get_job(retry_id)
-    assert retry["status"] == "failed"
-    assert retry["done_skus"] == 1
-    assert not await store.start_job_item(retry_id, sku_id)
+    assert retry["status"] == "running"
+    assert retry["done_skus"] == 0
+    assert (await store.get_job_items(retry_id))[0]["status"] == "dispatch_unknown"
 
     publish.side_effect = None
-    second = client.post(f"/api/v1/tasks/{retry_id}/retry")
+    second = client.post(f"/api/v1/tasks/{original_id}/retry")
     assert second.status_code == 202
-    assert second.json()["job_id"] != retry_id
+    assert second.json()["job_id"] == retry_id
+    table = JobItemTable.__table__
+    async with store.engine.begin() as connection:
+        await connection.execute(update(table).where(table.c.job_id == UUID(retry_id)).values(
+            updated_at=datetime.now(timezone.utc) - timedelta(minutes=3),
+        ))
+    await dispatcher.dispatch_job_items(store, retry_id, str(TENANT_ID), payload)
     assert publish.call_count == 2
+    assert publish.call_args_list[0].kwargs["task_id"] == publish.call_args_list[1].kwargs["task_id"]
+    assert await store.start_job_item(retry_id, sku_id)
+    assert not await store.start_job_item(retry_id, sku_id)
+
+
+@pytest.mark.asyncio
+async def test_partial_dispatch_and_controls_preserve_running_skus(client, monkeypatch):
+    store = client.store
+    payload = _make_payload()
+    payload.skus.extend(payload.skus[0].model_copy(update={"sku_id": code}) for code in ("SKU-002", "SKU-003"))
+    job_id = await store.create_job(str(TENANT_ID), payload)
+    publish = Mock(side_effect=[None, OperationalError("Lost acknowledgement"), None])
+    monkeypatch.setattr(dispatcher.process_sku, "apply_async", publish)
+    await dispatcher.dispatch_job_items(store, job_id, str(TENANT_ID), payload)
+    assert {item["sku_id"]: item["status"] for item in await store.get_job_items(job_id)} == {
+        "SKU-001": "queued", "SKU-002": "dispatch_unknown", "SKU-003": "queued",
+    }
+    assert await store.start_job_item(job_id, "SKU-001")
+    path = f"/api/v1/tasks/{job_id}/control"
+    assert client.post(path, json={"action": "pause"}).json()["affected_skus"] == 2
+    assert not await store.start_job_item(job_id, "SKU-002")
+    await store.complete_job_item(job_id, "SKU-001", completed_assets=1, failed_assets=0)
+    assert client.post(path, json={"action": "cancel"}).json()["affected_skus"] == 2
+    assert client.post(path, json={"action": "resume"}).status_code == 409
+    assert {item["status"] for item in await store.get_job_items(job_id)} == {"done", "cancelled"}
+    assert (await store.get_job(job_id))["done_skus"] == 3
+
+
+@pytest.mark.asyncio
+async def test_review_and_export_only_selected_final_version(client, monkeypatch):
+    store = client.store
+    user = User(user_id=uuid4(), tenant_id=TENANT_ID, email="review@example.test")
+    tenant = Tenant(tenant_id=TENANT_ID, name="Test", api_key_hash="", plan=TenantPlan.pro)
+    app.dependency_overrides[get_current_principal] = lambda: (user, tenant)
+    payload = _make_payload()
+    payload.skus[0].output_types.append("detail_page")
+    job_id = await store.create_job(str(TENANT_ID), payload)
+    prefix = f"assets/{TENANT_ID}/{job_id}/"
+    version_ids = [await store.add_asset(
+        job_id=job_id, tenant_id=str(TENANT_ID), sku_id=payload.skus[0].sku_id,
+        output_type="main_image", platform="amazon", model_used=f"model-{index}",
+        status=AssetStatus.success, file_path=f"/api/v1/files/{prefix}{index}.png",
+    ) for index in range(2)]
+    storage = Mock(public_base_url="")
+    storage.get_internal = AsyncMock(return_value=b"image-bytes")
+    monkeypatch.setattr(task_review, "get_storage", lambda: storage)
+    route = f"/api/v1/tasks/{job_id}"
+    for version_id in version_ids:
+        response = client.put(f"{route}/reviews/{version_id}", json={"decision": "approved", "final": True})
+        assert response.status_code == 200, response.text
+    records = client.get(f"{route}/reviews").json()["reviews"]
+    assert [row["asset_id"] for row in records if row["final"]] == [version_ids[1]]
+    assert client.post(f"{route}/export", json={}).status_code == 409
+    response = client.post(f"{route}/export", json={"allow_partial": True})
+    assert response.status_code == 200, response.text
+    with ZipFile(BytesIO(response.content)) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        assert len(manifest["missing"]) == 3
+        assert [item["asset_id"] for item in manifest["files"]] == [version_ids[1]]
+        assert len(archive.namelist()) == 2
+    assert storage.get_internal.await_args_list[-1].args == (f"{prefix}1.png",)
+
+
+@pytest.mark.asyncio
+async def test_review_sample_and_delivery_roles(client, monkeypatch):
+    data = {}
+
+    async def save_upload(tenant_id, upload_id, content, extension):
+        assert content.startswith(b"\x89PNG")
+        return f"/api/v1/files/uploads/{tenant_id}/{upload_id}.{extension}"
+
+    async def save_asset(tenant_id, job_id, asset_id, content):
+        key = f"assets/{tenant_id}/{job_id}/{asset_id}.png"
+        data[key] = content
+        return f"/api/v1/files/{key}"
+
+    storage = Mock(public_base_url="")
+    storage.save_upload = AsyncMock(side_effect=save_upload)
+    storage.save_asset = AsyncMock(side_effect=save_asset)
+    storage.get_internal = AsyncMock(side_effect=data.get)
+    monkeypatch.setattr(onboarding, "get_storage", lambda: storage)
+    monkeypatch.setattr(task_review, "get_storage", lambda: storage)
+    tenant = Tenant(tenant_id=TENANT_ID, name="Test", api_key_hash="", plan=TenantPlan.pro)
+    operator = User(user_id=uuid4(), tenant_id=TENANT_ID, email="operator@example.test", role="operator")
+    reviewer = User(user_id=uuid4(), tenant_id=TENANT_ID, email="reviewer@example.test", role="reviewer")
+    app.dependency_overrides[get_current_user] = lambda: operator
+    app.dependency_overrides[get_current_principal] = lambda: (operator, tenant)
+    sample_path = "/api/v1/tasks/review-sample"
+    first = client.post(sample_path)
+    assert first.status_code == 200, first.text
+    assert client.post(sample_path).json() == first.json()
+    assert storage.save_asset.await_count == 2
+    job_id = first.json()["job_id"]
+    route = f"/api/v1/tasks/{job_id}"
+    job = client.get(route).json()
+    assert job["is_demo"]
+    version_ids = {asset["asset_id"] for asset in job["assets"]}
+    wrong = str(uuid5(UUID(job_id), "color-changed"))
+    correct = str(uuid5(UUID(job_id), "color-preserved"))
+    assert version_ids == {wrong, correct}
+    assert client.put(f"{route}/reviews/{correct}", json={"decision": "approved", "final": True}).status_code == 403
+    assert client.get(f"{route}/diagnostics").status_code == 403
+    app.dependency_overrides[get_current_principal] = lambda: (reviewer, tenant)
+    assert client.put(f"{route}/reviews/{wrong}", json={"decision": "revise", "reasons": ["color"]}).status_code == 200
+    assert client.put(f"{route}/reviews/{correct}", json={"decision": "approved", "final": True}).status_code == 200
+    exported = client.post(f"{route}/export", json={})
+    assert exported.status_code == 200, exported.text
+    with ZipFile(BytesIO(exported.content)) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        assert [row["asset_id"] for row in manifest["files"]] == [correct]
+    assert client.get(f"{route}/reviews").json()["exports"][0]["user_id"] == str(reviewer.user_id)
+
+
+@pytest.mark.asyncio
+async def test_reviewed_success_repairs_only_returned_version_after_resume(client, monkeypatch):
+    store = client.store
+    payload = _make_payload()
+    sku = payload.skus[0]
+    sku.target_platforms.append("pinduoduo")
+    job = await store.create_job(str(TENANT_ID), payload)
+    route = f"/api/v1/tasks/{job}"
+    ids = {}
+    for platform in sku.target_platforms:
+        ids[platform] = await store.add_asset(job_id=job, tenant_id=str(TENANT_ID), sku_id=sku.sku_id,
+            output_type="main_image", model_used="fixture", platform=platform,
+            status=AssetStatus.success, file_path=f"/{platform}.png")
+    await store.complete_job_item(job, sku.sku_id, completed_assets=2, failed_assets=0)
+    assert client.put(f"{route}/reviews/{ids['amazon']}", json={"decision": "approved", "final": True}).status_code == 200
+    assert client.put(f"{route}/reviews/{ids['pinduoduo']}", json={"decision": "revise", "note": "保留花纹"}).status_code == 200
+    publish = Mock()
+    monkeypatch.setattr(worker_tasks.process_sku, "apply_async", publish)
+    request = {"asset_ids": [ids["pinduoduo"]], "instruction": "保留花纹"}
+    assert client.post(f"{route}/repair-images", json=request).status_code == 202
+    original = publish.call_args.kwargs["args"]
+    assert client.post(f"{route}/control", json={"action": "pause"}).json()["affected_skus"] == 1
+    assert not await store.start_job_item(job, sku.sku_id, repair_id=original[-1]["id"])
+    assert client.post(f"{route}/control", json={"action": "resume"}).json()["affected_skus"] == 1
+    assert publish.call_args.kwargs["args"] == original
+    assert not await store.start_job_item(job, sku.sku_id)
+    assert await store.get_asset(job, sku.sku_id, "main_image", "pinduoduo") is None
+    monkeypatch.setattr(worker_tasks, "_get_store", AsyncMock(return_value=store))
+    monkeypatch.setattr(nodes, "get_image_provider", AsyncMock(return_value=None))
+    monkeypatch.setattr(nodes, "get_vector_store", Mock(return_value=None))
+    monkeypatch.setattr(BaseImageWorker, "prepare_generation_context", AsyncMock(return_value=GenerationContext(input_matches=True)))
+    generate = AsyncMock(return_value=AssetOutput(sku_id=sku.sku_id, output_type="main_image", platform="pinduoduo",
+        file_path="/new.png", model_used="fixture", status="success"))
+    monkeypatch.setattr(BaseImageWorker, "_generate_and_save", generate)
+    assert (await asyncio.to_thread(worker_tasks.process_sku.run, *original))["status"] == "done"
+    assert (await asyncio.to_thread(worker_tasks.process_sku.run, *original))["status"] == "skipped"
+    assert [call.kwargs["platform"] for call in generate.await_args_list] == ["pinduoduo"]
+    assets = client.get(route).json()["assets"]
+    assert {a["file_path"] for a in assets} == {"/new.png", "/pinduoduo.png", "/amazon.png"}
+    assert len({a["asset_id"] for a in assets}) == 3
+    reviews = client.get(f"{route}/reviews").json()["reviews"]
+    assert {r["asset_id"]: (r["decision"], r["final"]) for r in reviews} == {
+        ids["amazon"]: ("approved", True), ids["pinduoduo"]: ("revise", False)}
+    assert client.post(f"{route}/repair-images", json=request).status_code == 409
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting", ["retrying", "repair_pending", "repair_retrying"])
+async def test_cancel_blocks_late_retries_and_repairs(client, waiting):
+    store, payload = client.store, _make_payload()
+    job = await store.create_job(str(TENANT_ID), payload)
+    sku = payload.skus[0].sku_id
+    repair = "request" if waiting.startswith("repair") else None
+    async with store.engine.begin() as conn:
+        await conn.execute(update(JobItemTable).where(JobItemTable.job_id == UUID(job)).values(
+            status=waiting, generation_context={"manual_repair_id": repair} if repair else {}))
+    assert (await store.control_job(job, str(TENANT_ID), "cancel"))["affected_skus"] == 1
+    assert not await store.start_job_item(job, sku, repair_id=repair)
+    await store.mark_job_item_retrying(job, sku, "late", repair_id=repair)
+    assert (await store.get_job_items(job))[0]["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_worker_loss_reconciles_persisted_slots_and_leaves_live_sku_alone(client):
+    store, payload = client.store, _make_payload()
+    sku = payload.skus[0]
+    sku.target_platforms.append("pinduoduo")
+    job = await store.create_job(str(TENANT_ID), payload)
+    await store.start_job(job)
+    assert await store.start_job_item(job, sku.sku_id)
+    existing = await store.add_asset(job_id=job, tenant_id=str(TENANT_ID), sku_id=sku.sku_id,
+        output_type="main_image", platform="amazon", status=AssetStatus.success, file_path="/original.png", model_used="fixture")
+    cutoff = datetime.now(timezone.utc) + timedelta(seconds=1)
+    async with store.execution_lock(job, sku.sku_id) as acquired:
+        assert acquired and await store.recover_interrupted_items(cutoff) == 0
+    assert await store.recover_interrupted_items(cutoff) == 1
+    assert await store.recover_interrupted_items(cutoff) == 0
+    detail = client.get(f"/api/v1/tasks/{job}").json()
+    assert detail["status"] == "partial_fail"
+    assert (detail["job_items"][0]["completed_assets"], detail["job_items"][0]["failed_assets"]) == (1, 1)
+    assert [(a["platform"], a["status"]) for a in detail["assets"]] == [("amazon", "success"), ("pinduoduo", "failed")]
+    assert detail["assets"][0]["asset_id"] == existing
 
 
 @pytest.mark.asyncio
@@ -224,6 +445,95 @@ async def test_repair_processes_only_the_selected_failed_image_in_place(client, 
     assert detail["job_items"][0]["failed_assets"] == 1
     assert {asset["asset_id"] for asset in detail["assets"]} >= set(asset_ids.values())
     assert client.post(path, json=request).status_code == 409
+    history = client.get(f"/api/v1/tasks/{job_id}/exception-history")
+    assert history.status_code == 200 and request["instruction"] not in history.text
+    outcome, submitted = history.json()["items"]
+    assert outcome["action"] == "task_repair_remaining" and outcome["sku_ids"] == [sku.sku_id]
+    assert (outcome["completed_assets"], outcome["failed_assets"]) == (3, 1)
+    assert submitted["action"] == "task_repair_requested" and submitted["requested_assets"] == 1
+    assert submitted["actor_id"] is not None and submitted["repair_id"] == outcome["repair_id"]
+    foreign_job = await store.create_job(str(OTHER_TENANT_ID), payload)
+    assert client.get(f"/api/v1/tasks/{foreign_job}/exception-history").status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_missing_selected_photo_is_reported_and_can_be_restored_in_place(client, monkeypatch):
+    store = client.store
+    payload = _make_payload()
+    sku = SkuInput.model_validate({
+        **payload.skus[0].model_dump(),
+        "product_image_url": "/api/v1/files/front.png",
+        "output_types": ["detail_page"],
+        "product_photos": {"front": "/api/v1/files/front.png", "back": "/api/v1/files/back.png"},
+        "slot_product_photos": {"detail_page:amazon:feature": ["back"], "detail_page:amazon:closeup": ["front"]},
+        "skipped_image_slots": ["detail_page:amazon:scene"],
+    })
+    payload.skus = [sku]
+    job_id = await store.create_job(str(TENANT_ID), payload)
+    route = f"/api/v1/tasks/{job_id}"
+    buffer = BytesIO()
+    Image.new("RGB", (24, 24), "red").save(buffer, format="PNG")
+    image = buffer.getvalue()
+    photos = {"front.png": image}
+    storage = AsyncMock()
+    storage.get_internal.side_effect = photos.get
+    storage.save_asset.side_effect = ["/saved-closeup.png", "/saved-feature.png"]
+    generate = AsyncMock(return_value=image)
+    publish = Mock()
+    monkeypatch.setattr("mediaforge.db.get_engine", lambda: store.engine)
+    monkeypatch.setattr("mediaforge.db.get_redis", AsyncMock(return_value=store.redis))
+    monkeypatch.setattr("mediaforge.storage.get_storage", lambda: storage)
+    monkeypatch.setattr("mediaforge.workers.image.base.get_storage", lambda: storage)
+    monkeypatch.setattr(worker_tasks, "_get_store", AsyncMock(return_value=store))
+    monkeypatch.setattr(worker_tasks.process_sku, "apply_async", publish)
+    monkeypatch.setattr(nodes, "get_image_provider", AsyncMock(return_value=None))
+    monkeypatch.setattr(nodes, "get_vector_store", Mock(return_value=None))
+    monkeypatch.setattr(nodes.OpenRouterClient, "generate_image", generate)
+    monkeypatch.setattr(BaseImageWorker, "_validate_generated_image", AsyncMock(return_value={"passed": True}))
+    monkeypatch.setattr(BaseImageWorker, "prepare_generation_context", AsyncMock(return_value=GenerationContext(
+        product_image_path=sku.product_image_url, input_matches=True,
+    )))
+
+    result = await asyncio.to_thread(
+        worker_tasks.process_sku.run, job_id, str(TENANT_ID), sku.model_dump(mode="json"), "fast", "fast",
+    )
+    assert result["status"] == "partial_fail"
+    detail = client.get(route).json()
+    assets = {asset["platform"]: asset for asset in detail["assets"]}
+    failed, succeeded = assets["amazon:feature"], assets["amazon:closeup"]
+    assert failed["status"] == "failed"
+    assert "背面照片无法读取" in failed["error_msg"]
+    assert succeeded["status"] == "success"
+    issues = client.get("/api/v1/tasks/exceptions").json()["items"]
+    assert [(issue["job_id"], issue["sku_id"], issue["code"]) for issue in issues] == [
+        (job_id, sku.sku_id, "original_missing"),
+    ]
+    context = (await store.get_job_items(job_id))[0]["generation_context"]
+    assert [(attempt["platform"], attempt["image_calls"]) for attempt in context["image_attempts"]] == [
+        ("amazon:feature", 0), ("amazon:closeup", 1),
+    ]
+    assert generate.await_count == 1
+
+    photos["back.png"] = image
+    response = client.post(f"{route}/repair-images", json={"asset_ids": [failed["asset_id"]]})
+    assert response.status_code == 202, response.text
+    queued = publish.call_args.kwargs["args"]
+    assert (await asyncio.to_thread(worker_tasks.process_sku.run, *queued))["status"] == "done"
+    assert (await asyncio.to_thread(worker_tasks.process_sku.run, *queued))["status"] == "skipped"
+    detail = client.get(route).json()
+    assert detail["job_items"][0]["completed_assets"] == 2
+    assert detail["job_items"][0]["failed_assets"] == 0
+    assert [asset for asset in detail["assets"] if asset["platform"] == "amazon:closeup"] == [succeeded]
+    assert generate.await_count == 2
+    assert client.get("/api/v1/tasks/exceptions").json()["items"] == []
+    history = client.get(f"{route}/exception-history").json()["items"]
+    assert [entry["action"] for entry in history] == ["task_repair_completed", "task_repair_requested"]
+    assert history[0]["sku_ids"] == [sku.sku_id]
+    assert (history[0]["completed_assets"], history[0]["failed_assets"]) == (2, 0)
+    diagnostics = client.get(f"{route}/diagnostics")
+    assert diagnostics.status_code == 200
+    assert [entry["action"] for entry in diagnostics.json()["actions"]] == [item["action"] for item in history]
+    assert "背面照片" not in diagnostics.text
 
 
 @pytest.mark.asyncio
@@ -248,6 +558,14 @@ async def test_repair_queue_failure_restores_terminal_counts_and_can_be_retried(
     publish.side_effect = None
     assert client.post(path, json=request).status_code == 202
     assert not await store.start_job_item(job_id, sku_id, repair_id="stale")
+    pending = (await store.get_job_items(job_id))[0]
+    await store.fail_unqueued_image_repair(job_id, sku_id, "stale")
+    await store.complete_image_repair(job_id, sku_id, "stale")
+    assert (await store.get_job_items(job_id))[0]["status"] == pending["status"] == "repair_pending"
+    latest, outcome, submitted = client.get(f"/api/v1/tasks/{job_id}/exception-history").json()["items"]
+    assert latest["action"] == submitted["action"] == "task_repair_requested"
+    assert outcome["action"] == "task_repair_queue_failed" and outcome["failed_assets"] == 1
+    assert outcome["repair_id"] == submitted["repair_id"] != latest["repair_id"]
 
 
 @pytest.mark.asyncio

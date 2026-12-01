@@ -26,8 +26,9 @@ export const fbaCategories = {
   consumer_electronics: '消费电子', clothing: '服装与配饰', media: '媒体',
 } as const
 
-type Source = { version: string; effective_from: string; effective_to: string; source_url: string }
-export type Charge = { name: string; amount: string; source: Source }
+type RateEvidence = { version: string; effective_from: string; effective_to: string; source_url?: string | null }
+type Source = RateEvidence & { source_url: string }
+export type Charge = { name: string; amount: string; source: RateEvidence }
 export type Duty = { name: string; basis: 'customs_value' | 'per_unit' | 'fixed'; rate?: string; amount?: string; source: Source }
 type FbaInput = {
   tool: 'fba'; category: keyof typeof fbaCategories; dimensions_in: [string, string, string]; weight_lb: string;
@@ -59,7 +60,7 @@ type Listing = ProductEvidence & {
   rating: string | null; description: string | null; category_path: string[] | null; first_available: string | null;
   image_count: number | null; has_aplus: boolean | null; image_url: string | null;
 }
-type Line = { name: string; amount_usd: string | null; formula: string; source: Source | null; source_type: 'official' | 'manual' | 'calculated' | 'unknown' }
+type Line = { name: string; amount_usd: string | null; formula: string; source: RateEvidence | null; source_type: 'official' | 'manual' | 'calculated' | 'unknown' }
 export type ScriptResult = {
   report_id: string; schema_version: 1; site: 'US'; collected_at: string; status: ScriptStatus; warnings: string[];
 } & (

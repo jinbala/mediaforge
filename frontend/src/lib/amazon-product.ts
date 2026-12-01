@@ -18,6 +18,31 @@ export type ProductReviewSample = {
   variant: string | null
   verified: boolean | null
   helpful: number | null
+  source_detail?: string | null
+}
+
+export type AuthorizedProductReview = {
+  text: string
+  source_detail: string
+  stars: number | null
+  date: string | null
+  variant: string | null
+  verified: boolean | null
+  helpful?: number | null
+}
+
+export type ProductMediaReview = {
+  kind: 'image' | 'video'
+  position: number
+  media_url: string
+  collected_at: string
+  status: 'reviewed' | 'unreadable'
+  notes: string
+  score: number | null
+  observed_width?: number | null
+  observed_height?: number | null
+  asin: string
+  reviewed_at: string
 }
 
 export type ProductPage = {
@@ -68,7 +93,7 @@ export type ProductCandidate = {
 }
 
 export type ProductReviewPage = {
-  bucket: 'one' | 'two' | 'three' | 'recent'
+  bucket: 'one' | 'two' | 'three' | 'four' | 'five' | 'recent'
   url: string
   collected_at: string
   rows: ProductReviewSample[]
@@ -149,10 +174,18 @@ export type ProductAnalysis = {
 }
 
 export type ProductDepth = {
+  authorized_reviews?: ProductReviewSample[]
+  media_reviews?: ProductMediaReview[]
+  finance_costs?: ProductCosts | null
+  finance_history?: Array<{
+    saved_at: string; attempt: number; previous_costs: ProductCosts | null; costs: ProductCosts
+    previous_finance: ProductFinance | null; finance: ProductFinance
+  }>
   overview: ProductPage | null
   searches: ProductSearch[]
   candidates: ProductCandidate[]
   competitors: ProductPage[]
+  review_variant?: ProductPage | null
   review_pages: ProductReviewPage[]
   analysis: ProductAnalysis | null
 }

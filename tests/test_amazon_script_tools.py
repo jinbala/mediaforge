@@ -146,18 +146,21 @@ async def test_req041_competitors_align_when_one_fails(client):
     assert second["reason"] and second["price"] is None
 
 
+FBA = {
+    "tool": "fba",
+    "category": "home_kitchen",
+    "dimensions_in": [4, "0.5", 6],
+    "weight_lb": "0.125",
+    "price_usd": "10",
+    "ship_date": "2026-10-15",
+    "storage_start": "2026-09-30",
+    "storage_days": 2,
+    "selling_plan": "individual",
+}
+
+
 async def test_req042_fba_effective_dates_storage_surcharge_and_missing_band(client):
-    body = {
-        "tool": "fba",
-        "category": "home_kitchen",
-        "dimensions_in": [4, "0.5", 6],
-        "weight_lb": "0.125",
-        "price_usd": "10",
-        "ship_date": "2026-10-15",
-        "storage_start": "2026-09-30",
-        "storage_days": 2,
-        "selling_plan": "individual",
-    }
+    body = FBA
     response = await client.post(URL, headers=AUTH, json=body)
     assert response.status_code == 200, response.text
     result = response.json()
@@ -172,6 +175,44 @@ async def test_req042_fba_effective_dates_storage_surcharge_and_missing_band(cli
     response = await client.post(URL, headers=AUTH, json={**body, "weight_lb": "2"})
     result = response.json()
     assert result["status"] == "incomplete" and result["total_usd"] is None
+
+
+async def test_req042_fba_accepts_manual_quotes_without_links(client):
+    quote = {
+        "version": "报价单-001",
+        "effective_from": "2026-10-01",
+        "effective_to": "2026-10-31",
+    }
+    fee = {"name": "入库配置费", "amount": "1.50", "source": quote}
+    override = {"name": "配送费", "amount": "6", "source": quote}
+    body = {**FBA, "service_fees": [fee], "fulfillment_override": override}
+    response = await client.post(URL, headers=AUTH, json=body)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["status"] == "success"
+    lines = {line["name"]: line for line in result["lines"]}
+    for name, amount in (("入库配置费", "1.50"), ("配送费", "6.00")):
+        assert lines[name]["amount_usd"] == amount
+        assert lines[name]["source_type"] == "manual"
+        assert lines[name]["source"] == {**quote, "source_url": None}
+    assert lines["销售佣金"]["source"]["source_url"].startswith("https://")
+
+    expired_quote = {**quote, "effective_to": "2026-10-14"}
+    response = await client.post(
+        URL, headers=AUTH, json={**body, "service_fees": [{**fee, "source": expired_quote}]}
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["status"] == "incomplete"
+    expired_line = next(line for line in result["lines"] if line["name"] == fee["name"])
+    assert expired_line["amount_usd"] is None
+
+    for url in ("http://example.test/fees", "https://name:password@example.test/fees"):
+        invalid_fee = {**fee, "source": {**quote, "source_url": url}}
+        response = await client.post(
+            URL, headers=AUTH, json={**body, "service_fees": [invalid_fee]}
+        )
+        assert response.status_code == 422, response.text
 
 
 RATE = {
@@ -215,6 +256,11 @@ async def test_req043_landed_decimals_tax_basis_and_unknown_rates(client):
     result = response.json()
     assert result["status"] == "incomplete" and result["total_usd"] is None
     assert result["known_subtotal_usd"] == "35.00" and result["pending"]
+    rate_without_url = {key: value for key, value in RATE.items() if key != "source_url"}
+    response = await client.post(
+        URL, headers=AUTH, json={**body, "exchange_source": rate_without_url}
+    )
+    assert response.status_code == 422, response.text
 
 
 @respx.mock

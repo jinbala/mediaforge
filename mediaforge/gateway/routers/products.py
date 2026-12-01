@@ -1,15 +1,15 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import Literal
-from uuid import UUID
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from loguru import logger
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints, field_serializer
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 
 from mediaforge.db.engine import get_engine
+from mediaforge.db.product_catalog import find_visible_products, product_scope as _product_scope
 from mediaforge.db.redis_client import get_redis
 from mediaforge.db.tables import HiddenPublicProductTable, ProductTable
 from mediaforge.gateway.dependencies import get_tenant_only
@@ -24,6 +24,8 @@ ProductScope = Literal["all", "global", "private", "hidden"]
 class ProductResponse(BaseModel):
     document_id: str
     sku_code: str
+    display_title: str | None = None
+    product_note: str | None = None
     visibility: str
     source_type: str
     category: str
@@ -41,6 +43,10 @@ class ProductResponse(BaseModel):
     indexed_at: datetime | None
     updated_at: datetime
     hidden: bool = False
+
+    @field_serializer("product_note")
+    def serialize_product_note(self, product_note: str | None) -> str | None:
+        return product_note if self.visibility == "private" else None
 
 
 class ProductListResponse(BaseModel):
@@ -71,22 +77,42 @@ class PublicProductVisibility(BaseModel):
     hidden: bool
 
 
-def _product_scope(scope: ProductScope, tenant_id: UUID):
-    table = ProductTable.__table__
-    private = and_(table.c.visibility == "private", table.c.tenant_id == tenant_id)
-    if scope == "private":
-        return private
+class ProductTitleResponse(BaseModel):
+    display_title: str | None
 
-    hidden_table = HiddenPublicProductTable.__table__
-    hidden = select(hidden_table.c.document_id).where(
-        hidden_table.c.tenant_id == tenant_id,
-        hidden_table.c.document_id == table.c.document_id,
-    ).exists()
-    if scope == "hidden":
-        return and_(table.c.visibility == "global", hidden)
 
-    public = and_(table.c.visibility == "global", ~hidden)
-    return or_(public, private) if scope == "all" else public
+class ProductTitleUpdate(BaseModel):
+    document_id: str = Field(min_length=1, max_length=160, pattern=r"^[^\x00]*[^\s\x00][^\x00]*$")
+    display_title: Annotated[
+        str, StringConstraints(strip_whitespace=True, max_length=160, pattern=r"^[^\x00]*$")
+    ] | None
+
+
+class ProductNoteResponse(BaseModel):
+    product_note: str | None
+
+
+class ProductNoteUpdate(BaseModel):
+    document_id: str = Field(min_length=1, max_length=160, pattern=r"^[^\x00]*[^\s\x00][^\x00]*$")
+    product_note: Annotated[
+        str, StringConstraints(strip_whitespace=True, max_length=500, pattern=r"^[^\x00]*$")
+    ] | None
+
+
+@router.get("/lookup", response_model=ProductResponse)
+async def lookup_product(
+    document_id: str | None = Query(None, max_length=512),
+    sku_code: str | None = Query(None, max_length=255),
+    tenant: Tenant = Depends(get_tenant_only),
+) -> ProductResponse:
+    if not (document_id or sku_code):
+        raise HTTPException(status_code=422, detail="请选择一条商品记录")
+    rows = await find_visible_products(tenant.tenant_id, document_id=document_id, sku_code=sku_code)
+    if len(rows) > 1:
+        raise HTTPException(status_code=409, detail="存在同编码商品，请从商品库选择具体记录")
+    if not rows:
+        raise HTTPException(status_code=404, detail="商品已隐藏、移除或不可访问，请重新选择")
+    return ProductResponse(**rows[0])
 
 
 @router.get("", response_model=ProductListResponse)
@@ -112,6 +138,8 @@ async def list_products(
             condition,
             or_(
                 table.c.sku_code.ilike(pattern),
+                table.c.display_title.ilike(pattern),
+                and_(_product_scope("private", tenant.tenant_id), table.c.product_note.ilike(pattern)),
                 table.c.description.ilike(pattern),
                 table.c.category.ilike(pattern),
                 table.c.style.ilike(pattern),
@@ -215,6 +243,50 @@ async def product_summary(
     return ProductSummaryResponse(**dict(row))
 
 
+@router.put("/title", response_model=ProductTitleResponse)
+async def update_product_title(
+    payload: ProductTitleUpdate,
+    tenant: Tenant = Depends(get_tenant_only),
+) -> ProductTitleResponse:
+    table = ProductTable.__table__
+    display_title = payload.display_title or None
+    async with get_engine().begin() as connection:
+        updated_id = await connection.scalar(
+            table.update()
+            .where(
+                table.c.document_id == payload.document_id,
+                _product_scope("private", tenant.tenant_id),
+            )
+            .values(display_title=display_title)
+            .returning(table.c.document_id)
+        )
+        if updated_id is None:
+            raise HTTPException(404, "找不到可修改标题的企业商品。")
+    return ProductTitleResponse(display_title=display_title)
+
+
+@router.put("/note", response_model=ProductNoteResponse)
+async def update_product_note(
+    payload: ProductNoteUpdate,
+    tenant: Tenant = Depends(get_tenant_only),
+) -> ProductNoteResponse:
+    table = ProductTable.__table__
+    product_note = payload.product_note or None
+    async with get_engine().begin() as connection:
+        updated_id = await connection.scalar(
+            table.update()
+            .where(
+                table.c.document_id == payload.document_id,
+                _product_scope("private", tenant.tenant_id),
+            )
+            .values(product_note=product_note)
+            .returning(table.c.document_id)
+        )
+        if updated_id is None:
+            raise HTTPException(404, "找不到可修改备注的企业商品。")
+    return ProductNoteResponse(product_note=product_note)
+
+
 @router.put("/visibility/{document_id:path}", status_code=204)
 async def set_public_product_visibility(
     document_id: str,
@@ -247,11 +319,7 @@ async def delete_product(
     tenant: Tenant = Depends(get_tenant_only),
 ) -> None:
     table = ProductTable.__table__
-    owned = and_(
-        table.c.document_id == document_id,
-        table.c.tenant_id == tenant.tenant_id,
-        table.c.visibility == "private",
-    )
+    owned = and_(table.c.document_id == document_id, _product_scope("private", tenant.tenant_id))
     async with get_engine().begin() as connection:
         index_status = (
             await connection.execute(

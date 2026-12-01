@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from mediaforge.db.api_key_store import ApiKeyStore, generate_api_key
 from mediaforge.db.audit_store import audit
 from mediaforge.db.engine import get_engine
-from mediaforge.gateway.dependencies import get_current_principal
+from mediaforge.gateway.dependencies import check_role, get_current_principal
 from mediaforge.models.api_key import (
     ApiKeyCreateRequest,
     ApiKeyCreatedResponse,
@@ -46,6 +46,7 @@ async def create_api_key(
     in plaintext and cannot be retrieved again.
     """
     user, tenant = principal
+    check_role(user, "admin")
 
     if body.expires_at is not None and body.expires_at.tzinfo is None:
         raise HTTPException(status_code=422, detail="expires_at must be timezone-aware")
@@ -75,7 +76,8 @@ async def create_api_key(
 @router.get("", response_model=list[ApiKeyInfo])
 async def list_api_keys(principal=Depends(get_current_principal)):
     """List all API keys for the authenticated tenant."""
-    _, tenant = principal
+    user, tenant = principal
+    check_role(user, "admin")
     store = ApiKeyStore(get_engine())
     rows = await store.list_for_tenant(tenant.tenant_id)
     return [_to_info(r) for r in rows]
@@ -88,6 +90,7 @@ async def revoke_api_key(
 ):
     """Revoke an API key. Only keys belonging to the authenticated tenant can be revoked."""
     user, tenant = principal
+    check_role(user, "admin")
     store = ApiKeyStore(get_engine())
     revoked = await store.revoke(key_id, tenant.tenant_id)
     if not revoked:

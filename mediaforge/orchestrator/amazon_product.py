@@ -19,7 +19,12 @@ from mediaforge.rag.amazon_product_collection import (
     collect_search,
     review_url,
 )
-from mediaforge.rag.amazon_research import AmazonFetchError, amazon_public_client, search_url
+from mediaforge.rag.amazon_research import (
+    AMAZON,
+    AmazonFetchError,
+    amazon_public_client,
+    search_url,
+)
 from mediaforge.rag.amazon_store_translation import (
     TranslationInputs,
     TranslationStage,
@@ -33,6 +38,8 @@ REVIEW_BUCKETS: dict[ReviewBucket, str] = {
     "one": "1 星",
     "two": "2 星",
     "three": "3 星",
+    "four": "4 星",
+    "five": "5 星",
     "recent": "最新",
 }
 _COLLECTION_LIMIT = asyncio.Semaphore(3)
@@ -176,11 +183,17 @@ async def _sample(
             )
 
         asin = overview.product.asin
+        # 旧任务恢复时沿用原四组范围，新任务一次登记六组，后续可分别重试。
+        registered = {key for key in steps.items if key.startswith("reviews-")}
+        review_rows = []
         for bucket, label in REVIEW_BUCKETS.items():
-            row = steps.register(
-                f"reviews-{bucket}", "reviews", f"{label}评论", review_url(asin, bucket)
-            )
+            key = f"reviews-{bucket}"
+            if registered and bucket in {"four", "five"} and key not in registered:
+                continue
+            row = steps.register(key, "reviews", f"{label}评论", review_url(asin, bucket))
+            review_rows.append((bucket, row))
 
+        for bucket, row in review_rows:
             def save_reviews(page):
                 depth.review_pages = [
                     item for item in depth.review_pages if item.bucket != page.bucket
@@ -196,6 +209,27 @@ async def _sample(
 
             await steps.collect(
                 row, "product-reviews", lambda: collect_reviews(client, asin, bucket), save_reviews
+            )
+
+        # 只取一个目标页明确列出的子 ASIN，证据独立保存，不混入目标的星级覆盖。
+        variant = next((value for value in overview.variant_asins
+                        if value not in {asin, overview.parent_asin}), None)
+        if variant is not None:
+            url = f"{AMAZON}/dp/{variant}"
+            row = steps.register(
+                f"review-variant-{variant}", "reviews", f"同家族评论核验：{variant}", url
+            )
+
+            def save_variant(page):
+                if page.product.asin != variant:
+                    raise AmazonFetchError(
+                        "变体链接返回了不同 ASIN。", "asin_mismatch", page.product.url
+                    )
+                depth.review_variant = page
+                return page.product.url, page.collected_at, len(page.reviews)
+
+            await steps.collect(
+                row, "product-reviews", lambda: collect_product(client, url), save_variant,
             )
 
 
@@ -248,6 +282,10 @@ async def collect_product_depth(run: AmazonResearchRun, token: UUID) -> None:
     snapshot = run.snapshot
     depth = snapshot.product_depth or ProductDepth()
     snapshot.product_depth = depth
+    depth.authorized_reviews = [
+        review.as_sample(position)
+        for position, review in enumerate(run.inputs.authorized_reviews, start=1)
+    ]
     steps = ProductResearchSteps(run, token)
     translation = TranslationStage(
         run,

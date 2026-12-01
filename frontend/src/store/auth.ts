@@ -20,6 +20,7 @@ export type User = {
   email: string
   display_name: string | null
   status: string
+  role?: 'admin' | 'operator' | 'reviewer'
 }
 
 type AuthResponse = {

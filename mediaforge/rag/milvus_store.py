@@ -71,9 +71,9 @@ class MilvusVectorStore(VectorStore):
         self._collection_ready = False
         self._init_lock = asyncio.Lock()
 
-    def _ensure_client(self) -> MilvusClient:
+    def _ensure_client(self, timeout: float | None = None) -> MilvusClient:
         if self._client is None:
-            kwargs: dict[str, Any] = {"uri": self.uri}
+            kwargs: dict[str, Any] = {"uri": self.uri, "timeout": timeout}
             if self.token:
                 kwargs["token"] = self.token
             if self.db_name and self.db_name != "default":
@@ -323,13 +323,17 @@ class MilvusVectorStore(VectorStore):
         return []
 
     async def health(self) -> dict:
-        client = self._ensure_client()
-        if not client.has_collection(self.collection):
+        return await asyncio.to_thread(self._check_health)
+
+    def _check_health(self) -> dict:
+        client = self._ensure_client(timeout=1)
+        if not client.has_collection(self.collection, timeout=1):
             return {"status": "ok", "backend": "milvus", "count": 0}
         rows = client.query(
             collection_name=self.collection,
             filter="",
             output_fields=["count(*)"],
+            timeout=1,
         )
         count = int(rows[0].get("count(*)", 0)) if rows else 0
         return {"status": "ok", "backend": "milvus", "count": count}

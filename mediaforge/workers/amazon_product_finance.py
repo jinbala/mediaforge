@@ -37,17 +37,8 @@ def _category_key(value: str) -> str:
     return " ".join(value.casefold().replace("’", "'").split())
 
 
-def _category_rank(
-    product: AmazonProduct | None, benchmark_category: str | None
-) -> tuple[int | None, str | None]:
-    """Select an observed BSR label, preferring the exact benchmark category."""
-
-    if product is None:
-        return None, None
-    leaf = _text(product.category)
-    if leaf is None and product.category_path:
-        leaf = _text(product.category_path[-1])
-
+def product_category_ranks(product: AmazonProduct) -> dict[str, tuple[int | None, str]]:
+    """按类目保存公开 BSR。同一类目有冲突名次时保留未知。"""
     rows = [row for row in product.sales_ranks if row.strip()]
     if not rows and product.rank:
         rows = [product.rank]
@@ -67,6 +58,20 @@ def _category_rank(
             elif ranks[key][0] != rank:
                 ranks[key] = (None, ranks[key][1])
 
+    return ranks
+
+
+def _category_rank(
+    product: AmazonProduct | None, benchmark_category: str | None
+) -> tuple[int | None, str | None]:
+    """Select an observed BSR label, preferring the exact benchmark category."""
+
+    if product is None:
+        return None, None
+    leaf = _text(product.category)
+    if leaf is None and product.category_path:
+        leaf = _text(product.category_path[-1])
+    ranks = product_category_ranks(product)
     for preferred in (benchmark_category, leaf):
         if preferred and (key := _category_key(preferred)) in ranks:
             return ranks[key]

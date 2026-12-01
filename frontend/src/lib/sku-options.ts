@@ -1,4 +1,24 @@
+import type { ReferenceProduct } from '@/components/ReferenceProductPicker'
+import type { ProductPhotoSelection } from '@/types/job'
+
 export type Option = { value: string; label: string; hint?: string }
+
+export const PHOTO_ROLES = { front: '正面', back: '背面', detail: '细节' } as const
+
+export function productPhotoRoles(selection?: ProductPhotoSelection) {
+  return typeof selection === 'string' ? [selection] : selection ?? []
+}
+
+export function sourceProductFields(product: ReferenceProduct) {
+  return {
+    sku_id: product.sku_code,
+    product_name: product.description || product.sku_code,
+    product_image_url: product.image_url,
+    category: product.category,
+    source_product_id: product.document_id,
+    color_variant: product.color ?? '',
+  }
+}
 
 export const CATEGORY_OPTIONS: Option[] = [
   { value: '服饰', label: '服饰' },
@@ -58,6 +78,37 @@ export function platformRuleSummary(platforms: string[]): string {
   if (platforms.length === 0) return '请选择目标平台'
   if (platforms.length > 1) return `将为 ${platforms.length} 个平台分别应用主图与质检规则`
   return PLATFORM_OPTIONS.find((option) => option.value === platforms[0])?.hint ?? '按平台应用图片规则'
+}
+
+export const GENERATION_OUTPUT_LABELS: Record<string, string> = {
+  main_image: '主图',
+  scene: '场景图',
+  feature: '卖点图',
+  closeup: '特写图',
+  pdd_white_background: '白底图',
+}
+
+export function generationSlotKey(platform: string, slot: string) {
+  return ['scene', 'feature', 'closeup'].includes(slot) ? `detail_page:${platform}:${slot}` : `${slot}:${platform}`
+}
+
+export function generationPlan(platforms: string | readonly string[], outputs: readonly string[], skippedSlots: readonly string[] = []) {
+  const knownPlatforms = Array.from(new Set(
+    (typeof platforms === 'string' ? platforms.split(',') : platforms).map((platform) => platform.trim().toLowerCase()).filter(Boolean),
+  ))
+  return knownPlatforms.map((platform) => ({
+    platform,
+    label: PLATFORM_OPTIONS.find((option) => option.value === platform)?.label ?? platform,
+    slots: [
+      ...(outputs.includes('main_image') ? ['main_image'] : []),
+      ...(outputs.includes('detail_page') ? ['scene', 'feature', 'closeup'] : []),
+      ...(platform === 'pinduoduo' && outputs.includes('pdd_white_background') ? ['pdd_white_background'] : []),
+    ].filter((slot) => !skippedSlots.includes(generationSlotKey(platform, slot))),
+  })).filter((row) => row.slots.length)
+}
+
+export function plannedImageCount(platforms: string | readonly string[], outputs: readonly string[], skippedSlots?: readonly string[]) {
+  return generationPlan(platforms, outputs, skippedSlots).reduce((total, row) => total + row.slots.length, 0)
 }
 
 const PLATFORM_MARKETS: Record<string, string> = {

@@ -5,7 +5,7 @@ from langchain_core.runnables import RunnableConfig
 
 from mediaforge.config import get_settings
 from mediaforge.db.image_provider import decrypt_api_key, get_image_provider
-from mediaforge.models.job import GenerationContext, SkuInput
+from mediaforge.models.job import AssetOutput, GenerationContext, SkuInput, generation_slots
 from mediaforge.orchestrator.state import JobState
 from mediaforge.rag.factory import get_vector_store
 from mediaforge.workers.base import WorkerResult
@@ -81,6 +81,18 @@ async def image_worker(state: dict, config: RunnableConfig | None = None) -> dic
     client = OpenRouterClient(image_provider=connection)
     result = WorkerResult()
     generation_context = GenerationContext.model_validate(state["generation_context"])
+    if sku.reference_mode == "specified" and sku.reference_fallback == "strict" and generation_context.reference_warning:
+        return {
+            "completed": [],
+            "failed": [
+                AssetOutput(sku_id=sku.sku_id, output_type=output_type, platform=platform,
+                            model_used=effective_model, status="failed", error=generation_context.reference_warning)
+                for output_type, platform in generation_slots(
+                    sku.target_platforms, sku.output_types, sku.skipped_image_slots,
+                )
+            ],
+            "logs": [f"Specified reference requires review for {sku.sku_id}"],
+        }
     if sku.presentation_mode == "auto":
         sku.presentation_mode = generation_context.presentation_mode
 
@@ -96,19 +108,24 @@ async def image_worker(state: dict, config: RunnableConfig | None = None) -> dic
         ("social", SocialWorker),
     ]
     repair = state.get("image_repair")
+    quality_outputs = state.get("quality_retry_outputs")
+    selected_outputs = repair["outputs"] if repair else quality_outputs
+    if quality_outputs is not None:
+        result.success.extend(state.get("completed", []))
     for output_type, worker_cls in worker_classes:
         if output_type not in sku.output_types:
             continue
-        if repair and output_type not in repair["outputs"]:
+        if selected_outputs is not None and output_type not in selected_outputs:
             continue
         worker = worker_cls(
             client,
             model=effective_model,
             vector_store=vector_store,
         )
+        if selected_outputs is not None:
+            worker.repair_platforms = set(selected_outputs[output_type])
         if repair:
             worker.repair_id = repair["id"]
-            worker.repair_platforms = set(repair["outputs"][output_type])
             worker.repair_instruction = repair["instruction"]
         r = await worker.run(
             sku,
@@ -120,6 +137,13 @@ async def image_worker(state: dict, config: RunnableConfig | None = None) -> dic
         result.success.extend(r.success)
         result.failed.extend(r.failed)
 
+    if quality_outputs is not None:
+        refreshed = {(asset.output_type, asset.platform) for asset in result.success + result.failed}
+        result.failed.extend(
+            asset for asset in state.get("failed", [])
+            if (asset.output_type, asset.platform) not in refreshed
+        )
+
     return {
         "completed": result.success,
         "failed": result.failed,
@@ -128,13 +152,24 @@ async def image_worker(state: dict, config: RunnableConfig | None = None) -> dic
     }
 
 
+def _quality_retry_outputs(failed: list[AssetOutput]) -> dict[str, list[str]]:
+    outputs: dict[str, list[str]] = {}
+    for asset in failed:
+        if asset.platform and "生成图质量检查未通过" in (asset.error or ""):
+            platforms = outputs.setdefault(asset.output_type, [])
+            if asset.platform not in platforms:
+                platforms.append(asset.platform)
+    return outputs
+
+
 def route_after_generation(state: JobState) -> str:
     failed = state.get("failed", [])
     if not failed:
         return "finalize_job"
-    if state.get("retry_count", 0) >= 1:
+    retry_limit = _sku_from_state(state).quality_retries if state.get("skus") else 1
+    if state.get("retry_count", 0) >= retry_limit:
         return "finalize_job"
-    if any("生成图质量检查未通过" in (asset.error or "") for asset in failed):
+    if _quality_retry_outputs(failed):
         return "prepare_retry"
     return "finalize_job"
 
@@ -172,8 +207,7 @@ def prepare_retry(state: JobState) -> dict:
         "generation_mode": retry_mode,
         "active_image_model": retry_model,
         "generation_context": context.model_dump(mode="json"),
-        "completed": [],
-        "failed": [],
+        "quality_retry_outputs": _quality_retry_outputs(state.get("failed", [])),
         "logs": [f"quality retry selected mode={retry_mode} model={retry_model}"],
     }
 
