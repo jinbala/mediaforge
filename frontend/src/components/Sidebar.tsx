@@ -22,6 +22,7 @@ const nav = [
   { name: '爆款商品库', href: '/products', icon: LibraryBig },
   { name: '亚马逊调研', href: '/research', icon: Search },
   { name: '图片创作', href: '/batch', icon: Sparkles },
+  { name: '图库', href: '/gallery', icon: LibraryBig },
   { name: '任务列表', href: '/tasks', icon: ClipboardList },
   { name: '智能助手', href: '/agent', icon: MessageSquare },
   { name: '设置', href: '/settings/api-keys', icon: Settings },

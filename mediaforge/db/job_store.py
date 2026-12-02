@@ -409,7 +409,6 @@ class JobStore:
         item = JobItemTable.__table__
         asset = AssetTable.__table__
         job_uuid = _as_uuid(job_id)
-        now = datetime.now(timezone.utc)
         async with self.engine.begin() as conn:
             original = (
                 await conn.execute(select(job).where(
@@ -447,19 +446,31 @@ class JobStore:
                 item.c.job_id == job_uuid,
                 item.c.sku_id.in_(by_sku),
                 item.c.status.in_(("done", "partial_fail", "failed")),
-            ))).mappings().all()
+            ).with_for_update())).mappings().all()
             if len(items) != len(by_sku):
                 raise ValueError("所选图片所属商品状态已更新，请刷新后重试")
+            now = datetime.now(timezone.utc)
             for row in items:
                 outputs: dict[str, list[str]] = {}
                 for selected_asset in by_sku[row["sku_id"]]:
                     outputs.setdefault(selected_asset["output_type"], []).append(selected_asset["platform"])
                 request = {"id": repair_id, "outputs": outputs, "instruction": instruction}
+                context = row["generation_context"] or {}
+                history = list(context.get("repair_history") or [])
+                previous = context.get("repair_request")
+                if previous and not any(entry["id"] == previous["id"] for entry in history):
+                    history.append({"instruction": "", **previous})
+                history.append({**request, "requested_at": now.isoformat()})
                 await conn.execute(update(item).where(
                     item.c.job_id == job_uuid, item.c.sku_id == row["sku_id"],
                 ).values(
                     status="repair_pending",
-                    generation_context={**(row["generation_context"] or {}), "manual_repair_id": repair_id, "repair_request": request},
+                    generation_context={
+                        **context,
+                        "manual_repair_id": repair_id,
+                        "repair_request": request,
+                        "repair_history": history,
+                    },
                     updated_at=now,
                 ))
             await conn.execute(update(job).where(job.c.job_id == job_uuid).values(
@@ -608,12 +619,21 @@ class JobStore:
         self, job_id: str, sku_id: str, generation_context: dict
     ) -> None:
         table = JobItemTable.__table__
+        match = (table.c.job_id == _as_uuid(job_id), table.c.sku_id == sku_id)
         async with self.engine.begin() as conn:
+            stored = await conn.scalar(
+                select(table.c.generation_context).where(*match).with_for_update()
+            ) or {}
+            repair_context = {
+                key: stored[key]
+                for key in ("manual_repair_id", "repair_request", "repair_history")
+                if key in stored
+            }
             await conn.execute(
                 update(table)
-                .where(table.c.job_id == _as_uuid(job_id), table.c.sku_id == sku_id)
+                .where(*match)
                 .values(
-                    generation_context=generation_context,
+                    generation_context={**generation_context, **repair_context},
                     updated_at=datetime.now(timezone.utc),
                 )
             )

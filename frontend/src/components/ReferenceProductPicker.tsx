@@ -31,6 +31,7 @@ export type ReferenceProduct = {
   image_url: string
   color?: string
   gallery_image_urls?: string[]
+  gallery_image_sources?: { url: string; source: string; job_id?: string; version_id?: string }[]
   sales_count: number
   visibility?: 'global' | 'private'
 }

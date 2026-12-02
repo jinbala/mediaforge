@@ -50,6 +50,7 @@ const MODEL_PREFERENCE_LABEL = {
   male: '男模特',
   no_face: '不露脸',
 } as const
+const MODEL_BODY_TYPE_LABEL = { auto: '自动', standard: '标准', plus_size: '大码' } as const
 
 function resolveImgUrl(path: string | null | undefined): string | null {
   if (!path) return null
@@ -94,6 +95,7 @@ export function SkuInputList({
         quality_results: context.quality_results ?? [],
         presentation_mode: context.presentation_mode ?? 'product_only',
         model_preference: context.model_preference ?? 'auto',
+        model_body_type: context.model_body_type ?? 'auto',
         product_attributes: context.product_attributes ?? {},
         retry_count: context.retry_count ?? 0,
         retry_mode: context.retry_mode ?? 'none',
@@ -271,9 +273,10 @@ function SkuRow({
             )}
           </DetailRow>
           {(generationContext?.presentation_mode === 'model_wear' || sku.presentation_mode === 'model_wear') && (
-            <DetailRow label="模特偏好">
-              {MODEL_PREFERENCE_LABEL[sku.model_preference ?? 'auto']}
-            </DetailRow>
+            <>
+              <DetailRow label="模特偏好">{MODEL_PREFERENCE_LABEL[sku.model_preference ?? 'auto']}</DetailRow>
+              <DetailRow label="模特体型">{MODEL_BODY_TYPE_LABEL[sku.model_body_type ?? 'auto']}</DetailRow>
+            </>
           )}
           {sku.style_hint && <DetailRow label="场景与风格">{sku.style_hint}</DetailRow>}
           {effectiveReference?.imageUrl && (

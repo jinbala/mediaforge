@@ -9,6 +9,7 @@ export type ImageSize = '1K' | '2K' | '4K'
 export type ReferenceMode = 'auto' | 'specified' | 'none'
 export type PresentationMode = 'auto' | 'model_wear' | 'product_only'
 export type ModelPreference = 'auto' | 'female' | 'male' | 'no_face'
+export type ModelBodyType = 'auto' | 'standard' | 'plus_size'
 export type AmazonImageRole = 'main' | 'scene' | 'feature' | 'closeup'
 export type AmazonImageReferences = Partial<Record<AmazonImageRole, { image_url: string; direction: string }>>
 
@@ -49,6 +50,7 @@ export type SkuInput = {
   amazon_image_references?: AmazonImageReferences
   presentation_mode: PresentationMode
   model_preference: ModelPreference
+  model_body_type?: ModelBodyType
   market: string
   aspect_ratio: AspectRatio
   image_size: ImageSize
@@ -109,6 +111,13 @@ export type ReferenceCandidate = {
   metadata: Record<string, unknown>
 }
 
+export type ImageRepairRequest = {
+  id: string
+  outputs: Record<string, string[]>
+  instruction: string
+  requested_at?: string
+}
+
 export type GenerationContext = {
   input_matches: boolean
   input_reason: string
@@ -122,10 +131,13 @@ export type GenerationContext = {
   style_prompt: string | null
   presentation_mode: 'model_wear' | 'product_only'
   model_preference: ModelPreference
+  model_body_type?: ModelBodyType
   product_attributes: Record<string, unknown>
   prompts: Record<string, string>
   quality_results: Array<Record<string, unknown>>
   image_attempts?: Array<Record<string, unknown>>
+  repair_history?: ImageRepairRequest[]
+  repair_request?: ImageRepairRequest | null
   retry_count: number
   retry_mode: 'none' | 'strict' | 'staged'
 }

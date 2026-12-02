@@ -414,6 +414,7 @@ class OpenRouterClient:
         product_image_path: str | bytes | None = None,
         ref_image_path: str | bytes | None = None,
         additional_product_images: tuple[tuple[str, str | bytes], ...] = (),
+        color_reference_path: bytes | None = None,
     ) -> dict:
         full_model = self.model_name(model)
         provider = self.image_provider if self.image_provider and model == self.image_provider.model_alias else None
@@ -422,10 +423,11 @@ class OpenRouterClient:
         reference_notes: list[str] = []
         # Image 1: new product photo (if provided)
         if product_image_path:
+            preserve_color = "color, " if color_reference_path is None else ""
             reference_notes.append(
                 "Reference Image 1 is the authoritative SOURCE PRODUCT IMAGE. Preserve its "
-                "category, silhouette, construction, color, material, patterns and distinctive "
-                "details exactly."
+                f"category, silhouette, construction, {preserve_color}material, patterns and "
+                "distinctive details exactly."
             )
             b64 = await self._encode_image(product_image_path, max_px=1024)
             references.append(
@@ -436,12 +438,26 @@ class OpenRouterClient:
             )
         for role, path in additional_product_images:
             reference_number = len(references) + 1
-            reference_notes.append(
-                f"Reference Image {reference_number} is a supplemental {role} photograph of the "
-                "same product. Use it to verify visible construction and details. Keep the "
-                "viewpoint directed by the primary source photograph."
-            )
+            if color_reference_path is None:
+                reference_notes.append(
+                    f"Reference Image {reference_number} is a supplemental {role} photograph of "
+                    "the same product. Use it to verify visible construction and details. Keep "
+                    "the viewpoint directed by the primary source photograph."
+                )
+            else:
+                reference_notes.append(
+                    f"Reference Image {reference_number} is supplemental appearance guidance "
+                    "for the approved color only. Do not copy its pose, framing or details."
+                )
             b64 = await self._encode_image(path, max_px=1024)
+            references.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+        if color_reference_path is not None:
+            reference_notes.append(
+                f"Reference Image {len(references) + 1} is the TARGET COLOR SAMPLE. "
+                "Use only its color for the product surfaces being recolored, not its "
+                "shape, construction, graphics, lighting or background."
+            )
+            b64 = await self._encode_image(color_reference_path, max_px=1024)
             references.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
         if ref_image_path:
             reference_number = len(references) + 1
@@ -486,13 +502,15 @@ class OpenRouterClient:
         product_image_path: str | bytes | None = None,
         ref_image_path: str | bytes | None = None,
         additional_product_images: tuple[tuple[str, str | bytes], ...] = (),
+        *,
+        color_reference_path: bytes | None = None,
     ) -> bytes:
         full_model = get_image_models()[model]
         sem = _get_image_semaphores()[full_model]
         async with sem:
             payload = await self._image_payload(
                 prompt, model, size, aspect_ratio, product_image_path, ref_image_path,
-                additional_product_images,
+                additional_product_images, color_reference_path,
             )
             if self.image_provider and self.image_provider.model_alias == model:
                 return await self._request_custom_image(self.image_provider, payload)

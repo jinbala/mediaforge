@@ -247,6 +247,7 @@ class ProductTable(Base):
     price = Column(Numeric(12, 2), nullable=True)
     image_url = Column(Text, nullable=False, default="")
     gallery_image_urls = Column(JSON, nullable=False, default=list, server_default="[]")
+    gallery_image_sources = Column(JSON, nullable=False, default=list, server_default="[]")
     search_text = Column(Text, nullable=False, default="")
     index_status = Column(String(20), nullable=False, default="pending")
     index_error = Column(Text, nullable=True)
@@ -445,3 +446,66 @@ class AmazonMonitorSampleTable(Base):
     )
     scheduled_at = Column(DateTime(timezone=True), primary_key=True)
     observation = Column(JSON, nullable=False)
+
+
+class RecolorJobTable(Base):
+    __tablename__ = "recolor_jobs"
+
+    id = Column(UUID(as_uuid=True), primary_key=True)
+    tenant_id = Column(
+        UUID(as_uuid=True), ForeignKey("tenants.tenant_id", ondelete="CASCADE"), nullable=False,
+    )
+    created_by = Column(UUID(as_uuid=True), nullable=False)
+    submission_key = Column(String(128), nullable=False)
+    request_hash = Column(String(64), nullable=False)
+    snapshot = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=now_utc)
+
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "submission_key", name="uq_recolor_submission"),
+        Index("ix_recolor_workspace_created", "tenant_id", "created_at"),
+    )
+
+
+class RecolorVersionTable(Base):
+    __tablename__ = "recolor_versions"
+
+    id = Column(UUID(as_uuid=True), primary_key=True)
+    job_id = Column(
+        UUID(as_uuid=True), ForeignKey("recolor_jobs.id", ondelete="CASCADE"), nullable=False
+    )
+    kind = Column(String(12), nullable=False)
+    color_id = Column(String(48), nullable=False)
+    slot_id = Column(String(48), nullable=False)
+    version = Column(Integer, nullable=False)
+    trial_version_id = Column(UUID(as_uuid=True), nullable=True)
+    previous_version_id = Column(UUID(as_uuid=True), nullable=True)
+    requested_by = Column(UUID(as_uuid=True), nullable=False)
+    instruction = Column(Text, nullable=False, default="")
+    status = Column(String(12), nullable=False)
+    model_used = Column(String(255), nullable=True)
+    file_key = Column(Text, nullable=True)
+    error = Column(Text, nullable=True)
+    lease_until = Column(DateTime(timezone=True), nullable=True)
+    review = Column(JSON, nullable=True)
+    is_final = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=now_utc)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=now_utc)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "job_id", "kind", "color_id", "slot_id", "version", name="uq_recolor_version"
+        ),
+        Index("ix_recolor_version_queue", "status", "created_at"),
+    )
+
+
+class RecolorOperationTable(Base):
+    __tablename__ = "recolor_operations"
+
+    job_id = Column(
+        UUID(as_uuid=True), ForeignKey("recolor_jobs.id", ondelete="CASCADE"), primary_key=True
+    )
+    key = Column(String(128), primary_key=True)
+    request_hash = Column(String(64), nullable=False)
+    result = Column(JSON, nullable=False)

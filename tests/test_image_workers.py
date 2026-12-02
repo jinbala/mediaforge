@@ -6,7 +6,13 @@ from PIL import Image
 from pydantic import ValidationError
 
 from mediaforge.gateway.routers.tasks import _exception_code
-from mediaforge.models.job import AssetOutput, BatchSubmitPayload, GenerationContext, SkuInput, generation_slots
+from mediaforge.models.job import (
+    AssetOutput,
+    BatchSubmitPayload,
+    GenerationContext,
+    SkuInput,
+    generation_slots,
+)
 from mediaforge.observability.cost_tracker import image_cost_estimate
 from mediaforge.orchestrator.nodes import route_after_generation
 from mediaforge.workers.image.detail_page import DetailPageWorker
@@ -284,3 +290,120 @@ def test_shein_and_temu_platform_rules_are_selected():
     assert aspect_ratio_for("temu", "detail_page") == "1:1"
     assert "SHEIN" in generation_instruction("shein", "main_image")
     assert "Temu" in generation_instruction("temu", "detail_page")
+
+
+def test_model_body_type_defaults_and_plus_size_prompt_are_independent():
+    defaults = SkuInput.model_validate(_apparel_photo_input())
+    assert defaults.model_body_type == "auto"
+    assert GenerationContext().model_body_type == "auto"
+
+    sku = SkuInput.model_validate(
+        _apparel_photo_input(model_body_type="plus_size", model_preference="female")
+    )
+    prompt = MainImageWorker(client=MagicMock(), model="pro")._build_prompt(
+        sku, platform="amazon"
+    )
+
+    assert "plus-size model" in prompt
+    assert "female model" in prompt
+    assert "model_preference" not in prompt
+    assert "waist, crotch, leg width" in prompt
+    assert "do not stretch, narrow, widen or otherwise distort the garment" in prompt
+
+    non_apparel = SkuInput.model_validate(
+        _apparel_photo_input(
+            product_name="ceramic mug",
+            category="kitchenware",
+            output_types=["main_image"],
+            model_body_type="plus_size",
+        )
+    )
+    assert MainImageWorker._resolve_presentation_mode(non_apparel) == "model_wear"
+
+
+@pytest.mark.asyncio
+async def test_plus_size_model_audit_blocks_mismatch_and_auto_keeps_legacy_pass(monkeypatch):
+    image = io.BytesIO()
+    Image.new("RGB", (2048, 2048), "white").save(image, format="PNG")
+    worker = MainImageWorker(client=MagicMock(), model="pro")
+    sku = SkuInput.model_validate(
+        _apparel_photo_input(
+            model_body_type="plus_size",
+            model_preference="female",
+            presentation_mode="model_wear",
+        )
+    )
+    audit_payload = {
+        "passed": True,
+        "product_consistency": 95,
+        "garment_fusion": 95,
+        "visual_quality": 90,
+        "platform_compliance": 90,
+        "model_preference_match": 100,
+        "model_body_type_match": 65,
+        "intent_adherence": 90,
+        "issues": [],
+        "reason": "人物看起来不是大码体型",
+    }
+    vision = AsyncMock(return_value=audit_payload)
+    monkeypatch.setattr(worker, "_vision_audit", vision)
+
+    result = await worker._validate_generated_image(
+        sku=sku,
+        platform="amazon",
+        aspect_ratio="1:1",
+        image_size="2K",
+        product_image_path=image.getvalue(),
+        ref_image_path=None,
+        generated_image=image.getvalue(),
+    )
+
+    assert result["passed"] is False
+    assert result["failed_checks"] == ["模特体型匹配 65<80"]
+    assert "plus_size" in vision.await_args.args[1]
+    assert "female" in vision.await_args.args[1]
+    assert "natural drape" in vision.await_args.args[1]
+    assert "waist, crotch" in vision.await_args.args[1]
+    assert "leg width" in vision.await_args.args[1]
+
+    defaults = SkuInput.model_validate(
+        _apparel_photo_input(model_body_type="auto", presentation_mode="model_wear")
+    )
+    assert defaults.model_body_type == "auto"
+
+    auto_audit = {**audit_payload, "model_body_type_match": 0}
+    vision.return_value = auto_audit
+    legacy_sku = SkuInput.model_validate(
+        _apparel_photo_input(model_body_type="auto", presentation_mode="model_wear")
+    )
+    legacy_result = await worker._validate_generated_image(
+        sku=legacy_sku,
+        platform="amazon",
+        aspect_ratio="1:1",
+        image_size="2K",
+        product_image_path=image.getvalue(),
+        ref_image_path=None,
+        generated_image=image.getvalue(),
+    )
+    assert legacy_result["passed"] is True
+    assert "模特体型匹配" not in "；".join(legacy_result["failed_checks"])
+
+    product_only = SkuInput.model_validate(
+        _apparel_photo_input(
+            model_body_type="plus_size",
+            presentation_mode="product_only",
+            output_types=["main_image"],
+        )
+    )
+    vision.return_value = {**auto_audit, "model_body_type_match": 0}
+    product_only_result = await worker._validate_generated_image(
+        sku=product_only,
+        platform="amazon",
+        aspect_ratio="1:1",
+        image_size="2K",
+        product_image_path=image.getvalue(),
+        ref_image_path=None,
+        generated_image=image.getvalue(),
+    )
+    assert product_only_result["passed"] is True
+    assert not any("体型" in check for check in product_only_result["failed_checks"])

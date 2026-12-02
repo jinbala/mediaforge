@@ -47,6 +47,7 @@ class GeneratedImageAudit(BaseModel):
     visual_quality: int = Field(ge=0, le=100)
     platform_compliance: int = Field(ge=0, le=100)
     model_preference_match: int = Field(ge=0, le=100)
+    model_body_type_match: int = Field(ge=0, le=100)
     intent_adherence: int = Field(ge=0, le=100)
     issues: list[str]
     reason: str
@@ -215,7 +216,7 @@ class BaseImageWorker(ABC):
     def _resolve_presentation_mode(cls, sku: SkuInput) -> str:
         if sku.presentation_mode != "auto":
             return sku.presentation_mode
-        if sku.model_preference in {"female", "male", "no_face"}:
+        if sku.model_preference in {"female", "male", "no_face"} or sku.model_body_type != "auto":
             return "model_wear"
         product_text = f"{sku.category} {sku.product_name}".lower()
         return (
@@ -236,6 +237,10 @@ class BaseImageWorker(ABC):
             "male": "a male model",
             "no_face": "a suitable model whose face is turned away or naturally hidden",
         }.get(sku.model_preference, "a suitable model")
+        if sku.model_body_type == "plus_size":
+            model_subject += " with a plus-size body type"
+        elif sku.model_body_type == "standard":
+            model_subject += " with a standard body type"
         framing = (
             "Show the model head-to-toe and keep every sellable garment fully visible. "
             if self.output_type == "main_image"
@@ -255,6 +260,12 @@ class BaseImageWorker(ABC):
             "flat-lay background, hanger, packaging and unrelated tags. Do not paste the flat "
             "garment onto the body. The garment must fit naturally with realistic folds, draping, "
             "fabric tension, body contact and occlusion."
+            + (
+                " Use a plus-size model while preserving the source garment's waist, crotch, leg width "
+                "and natural drape; do not stretch, narrow, widen or otherwise distort the garment to fit the body."
+                if sku.model_body_type == "plus_size"
+                else ""
+            )
         )
 
     @classmethod
@@ -497,6 +508,14 @@ class BaseImageWorker(ABC):
             if presentation_mode == "model_wear" and sku.model_preference != "auto"
             else "Set model_preference_match to 100. "
         )
+        body_type_instruction = (
+            f"The requested model body type is '{sku.model_body_type}'. Score model_body_type_match 0-100 "
+            "against the visible model independently of gender/face model_preference. For plus_size, "
+            "verify a visibly plus-size model, and ensure the garment retains its source waist, crotch, "
+            "leg width and natural drape rather than being distorted to fit; "
+            if presentation_mode == "model_wear" and sku.model_body_type != "auto"
+            else "Set model_body_type_match to 100 when body type is automatic or no model is shown. "
+        )
         attributes_instruction = (
             "Treat these source-image garment facts as exact audit criteria, including piece count, "
             f"types and construction details: {json.dumps(product_attributes, ensure_ascii=False)}. "
@@ -526,11 +545,12 @@ class BaseImageWorker(ABC):
                 f"Score intent_adherence 0-100 against this required visual role: {intent_instruction} "
                 + garment_fusion_instruction
                 + preference_instruction
+                + body_type_instruction
                 + attributes_instruction
                 + f"Platform-specific audit criteria: {platform_audit} "
                 + "Return JSON only: {\"passed\": true|false, \"product_consistency\": 0, "
                 "\"garment_fusion\": 0, \"visual_quality\": 0, \"platform_compliance\": 0, "
-                "\"model_preference_match\": 0, \"intent_adherence\": 0, "
+                "\"model_preference_match\": 0, \"model_body_type_match\": 0, \"intent_adherence\": 0, "
                 "\"issues\": [], \"reason\": \"concise Chinese explanation\"}."
             ),
             GeneratedImageAudit,
@@ -545,6 +565,7 @@ class BaseImageWorker(ABC):
                 100 if presentation_mode != "model_wear" or sku.model_preference == "auto" else 0,
             )
         )
+        body_type_score = int(audit.get("model_body_type_match", 100))
         intent_score = int(audit.get("intent_adherence", 0))
         if 80 <= product_score < 85:
             focused_review = await self._vision_audit(
@@ -576,6 +597,11 @@ class BaseImageWorker(ABC):
             product_score >= 85 and visual_score >= 70 and platform_score >= 70
             and (presentation_mode != "model_wear" or garment_fusion_score >= 80)
             and (sku.model_preference == "auto" or preference_score >= 80)
+            and (
+                sku.model_body_type == "auto"
+                or presentation_mode != "model_wear"
+                or body_type_score >= 80
+            )
             and intent_score >= 75
             and deterministic["passed"]
         )
@@ -594,6 +620,12 @@ class BaseImageWorker(ABC):
             failed_checks.append(f"服装融合质量 {garment_fusion_score}<80")
         if sku.model_preference != "auto" and preference_score < 80:
             failed_checks.append(f"模特偏好匹配 {preference_score}<80")
+        if (
+            presentation_mode == "model_wear"
+            and sku.model_body_type != "auto"
+            and body_type_score < 80
+        ):
+            failed_checks.append(f"模特体型匹配 {body_type_score}<80")
         if intent_score < 75:
             failed_checks.append(f"输出意图实现度 {intent_score}<75")
         if not deterministic["passed"]:
@@ -703,6 +735,7 @@ class BaseImageWorker(ABC):
             input_reason=reason,
             presentation_mode=self._resolve_presentation_mode(sku),
             model_preference=sku.model_preference,
+            model_body_type=sku.model_body_type,
             retrieval_query=" ".join(
                 filter(
                     None,

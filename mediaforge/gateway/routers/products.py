@@ -38,6 +38,7 @@ class ProductResponse(BaseModel):
     price: Decimal | None
     image_url: str
     gallery_image_urls: list[str] = Field(default_factory=list)
+    gallery_image_sources: list[dict] = Field(default_factory=list)
     index_status: str
     index_error: str | None
     indexed_at: datetime | None

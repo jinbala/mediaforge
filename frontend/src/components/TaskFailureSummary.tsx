@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { AlertCircle, Loader2, RotateCcw } from 'lucide-react'
 
 import { RetryUngeneratedSkuButton } from '@/components/JobTable'
+import { TaskRepairHistory } from '@/components/TaskRepairHistory'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -12,6 +13,7 @@ import { api, ApiError } from '@/lib/api'
 import { assetPreviewHref } from '@/lib/asset-file'
 import { PLATFORM_OPTIONS } from '@/lib/sku-options'
 import { assetOutputLabel } from '@/lib/task-assets'
+import { getSlotRepairHistory } from '@/lib/task-repair-history'
 import type { Asset, JobItem } from '@/types/job'
 
 function failureMessage(error: string | null) {
@@ -34,6 +36,12 @@ function failureMessage(error: string | null) {
   return { reason: text, issue: '' }
 }
 
+function failureAssetLabel(asset: Asset) {
+  const platform = asset.platform?.split(':')[0]
+  const platformLabel = PLATFORM_OPTIONS.find((option) => option.value === platform)?.label || platform
+  return [assetOutputLabel(asset), `SKU ${asset.sku_id}`, platformLabel].filter(Boolean).join(' · ')
+}
+
 export function TaskFailureSummary({
   jobId, assets, items, disabled, onUpdate, canRepair,
 }: {
@@ -44,7 +52,7 @@ export function TaskFailureSummary({
   canRepair: boolean
   onUpdate: (message?: string) => Promise<void>
 }) {
-  const [selection, setSelection] = useState<{ ids: string[]; label: string } | null>(null)
+  const [selection, setSelection] = useState<{ assets: Asset[]; label: string } | null>(null)
   const [instruction, setInstruction] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -56,7 +64,7 @@ export function TaskFailureSummary({
     failedSkus.has(asset.sku_id) && asset.platform &&
     ['main_image', 'detail_page', 'pdd_white_background'].includes(asset.output_type),
   )
-  const repairableIds = new Set(repairable.map((asset) => asset.asset_id))
+  const repairableById = new Map(repairable.map((asset) => [asset.asset_id, asset]))
   const representedSkus = new Set(failedAssets.map((asset) => asset.sku_id))
   const itemFailures = items.filter((item) =>
     (item.status === 'failed' || item.status === 'partial_fail') && !representedSkus.has(item.sku_id),
@@ -68,23 +76,21 @@ export function TaskFailureSummary({
     ? items.reduce((count, item) => count + item.failed_assets, 0)
     : failedAssets.length
   const rows = [
-    ...failedAssets.map((asset) => {
-      const platform = asset.platform?.split(':')[0]
-      const platformLabel = PLATFORM_OPTIONS.find((option) => option.value === platform)?.label || platform
-      return {
-        id: asset.asset_id,
-        label: [assetOutputLabel(asset), `SKU ${asset.sku_id}`, platformLabel].filter(Boolean).join(' · '),
-        href: asset.file_path ? assetPreviewHref(asset.file_path) : null,
-        ...failureMessage(asset.error_msg),
-      }
-    }),
+    ...failedAssets.map((asset) => ({
+      id: asset.asset_id,
+      label: failureAssetLabel(asset),
+      href: asset.file_path ? assetPreviewHref(asset.file_path) : null,
+      ...failureMessage(asset.error_msg),
+    })),
     ...itemFailures.map((item) => ({ id: item.sku_id, label: `SKU ${item.sku_id}`, href: null, ...failureMessage(item.error_msg) })),
   ]
 
-  const openRepair = (ids: string[], label: string) => {
+  const isBatch = (selection?.assets.length ?? 0) > 1
+  const singleAsset = isBatch ? undefined : selection?.assets[0]
+  const openRepair = (selectedAssets: Asset[], label: string) => {
     setInstruction('')
     setError(null)
-    setSelection({ ids, label })
+    setSelection({ assets: selectedAssets, label })
   }
   const submitRepair = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -94,7 +100,7 @@ export function TaskFailureSummary({
     try {
       const result = await api.post<{ queued_images: number; unqueued_images: number }>(
         `/v1/tasks/${jobId}/repair-images`,
-        { asset_ids: selection.ids, instruction: instruction.trim() },
+        { asset_ids: selection.assets.map(asset => asset.asset_id), instruction: instruction.trim() },
       )
       setSelection(null)
       const message = result.unqueued_images
@@ -124,7 +130,7 @@ export function TaskFailureSummary({
           )}
           {canRepair && repairable.length > 1 && (
             <Button size="sm" disabled={disabled || submitting} onClick={() =>
-              openRepair(repairable.map((asset) => asset.asset_id), `补生成 ${repairable.length} 张失败图`)
+              openRepair(repairable, `补生成 ${repairable.length} 张失败图`)
             }>
               <RotateCcw className="mr-2 h-4 w-4" />补生成全部失败图（{repairable.length}）
             </Button>
@@ -145,12 +151,15 @@ export function TaskFailureSummary({
                   {href && <Button asChild variant="ghost" size="sm">
                     <a href={href} target="_blank" rel="noreferrer">查看失败图</a>
                   </Button>}
-                  {canRepair && repairableIds.has(id) && <Button
+                  {canRepair && repairableById.has(id) && <Button
                     variant="outline"
                     size="sm"
                     aria-label={`补生成 ${label}`}
                     disabled={disabled || submitting}
-                    onClick={() => openRepair([id], `补生成 ${label}`)}
+                    onClick={() => {
+                      const asset = repairableById.get(id)
+                      if (asset) openRepair([asset], `补生成 ${label}`)
+                    }}
                   >补生成</Button>}
                 </div>
               </li>
@@ -159,14 +168,20 @@ export function TaskFailureSummary({
         ) : <p className="text-sm text-muted-foreground">这项任务没有保存具体的失败原因。</p>}
       </CardContent>
       <Dialog open={selection !== null} onOpenChange={(open) => { if (!open && !submitting) setSelection(null) }}>
-        <DialogContent>
+        <DialogContent className="max-h-[90dvh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{selection?.label}</DialogTitle>
             <DialogDescription>已通过质检的图片会保留，补生成结果会回到此任务。</DialogDescription>
           </DialogHeader>
           <form onSubmit={submitRepair} className="space-y-4">
+            {singleAsset && <TaskRepairHistory
+              history={getSlotRepairHistory(items, singleAsset)}
+              editor={{ value: instruction, onChange: setInstruction, disabled: submitting }}
+            />}
             <div className="space-y-2">
-              <label className="text-sm font-medium" htmlFor="repair-instruction">补充要求（选填）</label>
+              <label className="text-sm font-medium" htmlFor="repair-instruction">
+                {isBatch ? '共用补充要求（选填，适用于所有选中图位）' : '补充要求（选填）'}
+              </label>
               <Textarea
                 id="repair-instruction"
                 value={instruction}
@@ -176,6 +191,17 @@ export function TaskFailureSummary({
                 placeholder="例如：镜头拉近，只展示束脚裤脚口与走线"
               />
             </div>
+            {isBatch && <div className="space-y-2">
+              <p className="text-sm text-muted-foreground">以下历史按图位展示，仅供参考，不会套用到共用要求。</p>
+              <ul aria-label="所选图位的补生成历史" tabIndex={0} className="max-h-[40dvh] space-y-3 overflow-y-auto">
+                {selection?.assets.map(asset => (
+                  <li key={asset.asset_id} className="min-w-0 space-y-1">
+                    <h3 className="break-words text-sm font-medium">{failureAssetLabel(asset)}（{asset.platform}）</h3>
+                    <TaskRepairHistory history={getSlotRepairHistory(items, asset)} />
+                  </li>
+                ))}
+              </ul>
+            </div>}
             {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
             <DialogFooter>
               <Button type="button" variant="outline" disabled={submitting} onClick={() => setSelection(null)}>取消</Button>

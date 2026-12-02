@@ -1,5 +1,5 @@
 from enum import StrEnum
-from typing import Annotated, Literal
+from typing import Annotated, Literal, NotRequired, TypedDict
 from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -65,6 +65,7 @@ class SkuInput(BaseModel):
     amazon_image_references: dict[AmazonImageRole, AmazonImageReference] = Field(default_factory=dict)
     presentation_mode: Literal["auto", "model_wear", "product_only"] = "auto"
     model_preference: Literal["auto", "female", "male", "no_face"] = "auto"
+    model_body_type: Literal["auto", "standard", "plus_size"] = "auto"
     market: str = Field(default="US", min_length=2, max_length=3)
     aspect_ratio: Literal["auto"] | ImageAspectRatio = "auto"
     image_size: Literal["1K", "2K", "4K"] = "2K"
@@ -149,6 +150,13 @@ class ReferenceCandidate(BaseModel):
     metadata: dict = Field(default_factory=dict)
 
 
+class RepairHistoryEntry(TypedDict):
+    id: str
+    outputs: dict[str, list[str]]
+    instruction: str
+    requested_at: NotRequired[str]
+
+
 class GenerationContext(BaseModel):
     product_image_path: str | None = None
     input_matches: bool = False
@@ -163,10 +171,12 @@ class GenerationContext(BaseModel):
     style_prompt: str | None = None
     presentation_mode: Literal["model_wear", "product_only"] = "product_only"
     model_preference: Literal["auto", "female", "male", "no_face"] = "auto"
+    model_body_type: Literal["auto", "standard", "plus_size"] = "auto"
     product_attributes: dict = Field(default_factory=dict)
     prompts: dict[str, str] = Field(default_factory=dict)
     quality_results: list[dict] = Field(default_factory=list)
     image_attempts: list[dict] = Field(default_factory=list)
+    repair_history: list[RepairHistoryEntry] = Field(default_factory=list)
     retry_count: int = 0
     retry_mode: Literal["none", "strict", "staged"] = "none"
 

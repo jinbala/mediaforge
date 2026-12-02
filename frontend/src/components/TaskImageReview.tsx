@@ -8,8 +8,10 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Textarea } from '@/components/ui/textarea'
 import { TaskModelComparison } from '@/components/TaskModelComparison'
+import { TaskRepairHistory } from '@/components/TaskRepairHistory'
 import { resolveTaskAssets } from '@/lib/task-assets'
-import type { Asset, JobDetail } from '@/types/job'
+import { getSlotRepairHistory } from '@/lib/task-repair-history'
+import type { Asset, JobDetail, JobItem } from '@/types/job'
 
 const PHOTO_LABELS: Record<string, string> = { ...PHOTO_ROLES, cover: '封面' }
 
@@ -136,7 +138,7 @@ export function TaskImageReview({ job, canReview, canRepair, onRepair }: {
           <DialogHeader><DialogTitle>对照原图审图 · {original?.sku_id}</DialogTitle></DialogHeader>
           {activeSlot && <CompareVersions key={activeSlot} endpoint={endpoint} versions={versions} reviews={reviews}
             original={original?.product_image_url} preserve={original?.must_preserve} colorVariant={original?.color_variant}
-            attempts={job.job_items?.find((item) => item.sku_id === original?.sku_id)?.generation_context?.image_attempts}
+            items={job.job_items ?? []}
             repairableId={canRepair && currentVersion && !job.is_demo && job.control_state === 'active' &&
               ['done', 'failed', 'partial_fail'].includes(job.status) && reviews.get(currentVersion.asset_id)?.decision === 'revise'
               ? currentVersion.asset_id : undefined}
@@ -148,12 +150,12 @@ export function TaskImageReview({ job, canReview, canRepair, onRepair }: {
   )
 }
 
-function CompareVersions({ versions, reviews, original, preserve, colorVariant, endpoint, attempts, onSaved, canReview, repairableId, onRepair }: {
+function CompareVersions({ versions, reviews, original, preserve, colorVariant, endpoint, items, onSaved, canReview, repairableId, onRepair }: {
   versions: Asset[]; reviews: Map<string, Review>; original?: string; preserve?: string; colorVariant?: string;
   endpoint: string; onSaved: () => Promise<void>
   canReview: boolean
   repairableId?: string; onRepair: () => Promise<void>
-  attempts?: Array<Record<string, unknown>>
+  items: JobItem[]
 }) {
   const [chosenId, setChosenId] = useState(versions.find((asset) => reviews.get(asset.asset_id)?.final)?.asset_id ?? versions[versions.length - 1]?.asset_id)
   const [compareId, setCompareId] = useState('')
@@ -161,6 +163,7 @@ function CompareVersions({ versions, reviews, original, preserve, colorVariant, 
   const asset = versions.find((version) => version.asset_id === chosenId)
   const compare = versions.find((version) => version.asset_id === compareId)
   if (!asset) return <p>图片版本已不可用，请关闭后刷新任务。</p>
+  const attempts = items.find(item => item.sku_id === asset.sku_id)?.generation_context?.image_attempts
   function attemptFor(row: Asset) {
     return attempts?.find((attempt) => row.file_path && attempt.file_path === row.file_path)
   }
@@ -214,12 +217,14 @@ function CompareVersions({ versions, reviews, original, preserve, colorVariant, 
       <GenerationSettings key={`settings-${asset.asset_id}`} endpoint={endpoint} asset={asset} attempt={attempt} />
       {canReview && <ReviewForm key={`review-${asset.asset_id}`} asset={asset} review={reviews.get(asset.asset_id)} endpoint={endpoint} onSaved={onSaved} />}
       {repairableId === asset.asset_id && <ReviewRepair key={`${asset.asset_id}-${reviews.get(asset.asset_id)?.updated_at}`}
-        review={reviews.get(asset.asset_id)!} endpoint={endpoint} onRepair={onRepair} />}
+        review={reviews.get(asset.asset_id)!} endpoint={endpoint} onRepair={onRepair} history={getSlotRepairHistory(items, asset)} />}
     </div>
   )
 }
 
-function ReviewRepair({ review, endpoint, onRepair }: { review: Review; endpoint: string; onRepair: () => Promise<void> }) {
+function ReviewRepair({ review, endpoint, onRepair, history }: {
+  review: Review; endpoint: string; onRepair: () => Promise<void>; history: ReturnType<typeof getSlotRepairHistory>
+}) {
   const [instruction, setInstruction] = useState(
     [...review.reasons.map(reason => REASONS[reason as keyof typeof REASONS] ?? reason), review.note].filter(Boolean).join('。').slice(0, 500),
   )
@@ -238,7 +243,8 @@ function ReviewRepair({ review, endpoint, onRepair }: { review: Review; endpoint
       setBusy(false)
     }
   }}>
-    <label className="grid gap-1 text-sm">本次补生成要求<Textarea value={instruction} maxLength={500} onChange={event => setInstruction(event.target.value)} /></label>
+    <TaskRepairHistory history={history} editor={{ value: instruction, onChange: setInstruction, disabled: busy }} />
+    <label className="grid gap-1 text-sm">本次补生成要求<Textarea value={instruction} maxLength={500} disabled={busy} onChange={event => setInstruction(event.target.value)} /></label>
     <Button type="submit" size="sm" disabled={busy}>{busy ? '提交中' : '仅补生成这个图位'}</Button>
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
   </form>

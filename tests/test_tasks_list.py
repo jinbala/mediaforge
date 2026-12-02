@@ -428,10 +428,11 @@ async def test_repair_processes_only_the_selected_failed_image_in_place(client, 
     calls = []
 
     async def generate(worker, **kwargs):
-        calls.append((worker.output_type, kwargs["variant"], worker.repair_instruction))
+        variant = kwargs["variant"]
+        calls.append((worker.output_type, variant, worker.repair_instruction))
         return AssetOutput(
-            sku_id=sku.sku_id, output_type=worker.output_type, platform="amazon:closeup",
-            model_used="test", status="success", file_path="/repaired.png",
+            sku_id=sku.sku_id, output_type=worker.output_type, platform=f"amazon:{variant}",
+            model_used="test", status="success", file_path=f"/repaired-{variant}.png",
         )
 
     monkeypatch.setattr(BaseImageWorker, "_generate_and_save", generate)
@@ -454,6 +455,91 @@ async def test_repair_processes_only_the_selected_failed_image_in_place(client, 
     assert submitted["actor_id"] is not None and submitted["repair_id"] == outcome["repair_id"]
     foreign_job = await store.create_job(str(OTHER_TENANT_ID), payload)
     assert client.get(f"/api/v1/tasks/{foreign_job}/exception-history").status_code == 404
+
+    context = detail["job_items"][0]["generation_context"]
+    first_request = queued[-1]
+    first_entry, = context["repair_history"]
+    assert first_request == context["repair_request"] == {
+        "id": submitted["repair_id"], "outputs": {"detail_page": ["amazon:closeup"]},
+        "instruction": "Focus on the seam",
+    }
+    first_time = first_entry["requested_at"]
+    assert first_entry == {**first_request, "requested_at": first_time}
+    assert datetime.fromisoformat(first_time).utcoffset() == timedelta(0)
+
+    response = client.post(path, json={"asset_ids": [asset_ids["amazon:feature"]], "instruction": ""})
+    assert response.status_code == 202, response.text
+    queued = publish.call_args.kwargs["args"]
+    second_request = queued[-1]
+    assert second_request == {
+        "id": second_request["id"], "outputs": {"detail_page": ["amazon:feature"]}, "instruction": "",
+    }
+    assert second_request["id"] != first_request["id"]
+    assert (await asyncio.to_thread(worker_tasks.process_sku.run, *queued))["status"] == "done"
+    assert calls[-1] == ("detail_page", "feature", "")
+    context = client.get(f"/api/v1/tasks/{job_id}").json()["job_items"][0]["generation_context"]
+    assert context["repair_request"] == second_request
+    first, second = context["repair_history"]
+    assert first == first_entry
+    assert second == {**second_request, "requested_at": second["requested_at"]}
+    assert datetime.fromisoformat(second["requested_at"]).utcoffset() == timedelta(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("previous_is_recorded", [False, True])
+async def test_repair_history_preserves_legacy_request_across_workflow_retry(
+    client, previous_is_recorded,
+):
+    store = client.store
+    payload = _make_payload()
+    sku = payload.skus[0]
+    job_id = await store.create_job(str(TENANT_ID), payload)
+    asset_id = await store.add_asset(
+        job_id=job_id, tenant_id=str(TENANT_ID), sku_id=sku.sku_id,
+        output_type="main_image", platform="amazon", model_used="test", status=AssetStatus.failed,
+    )
+    previous_request = {
+        "id": str(uuid4()), "outputs": {"main_image": ["amazon"]}, "instruction": "Keep the framing",
+    }
+    previous_entry = dict(previous_request)
+    historical_context = {
+        "manual_repair_id": previous_request["id"], "repair_request": previous_request,
+        "image_attempts": [{"mode": "standard"}, {"mode": "strict"}],
+    }
+    if previous_is_recorded:
+        previous_entry["requested_at"] = "2026-01-02T03:04:05+00:00"
+        historical_context["repair_history"] = [previous_entry]
+    await store.save_job_item_context(job_id, sku.sku_id, historical_context)
+    await store.complete_job_item(job_id, sku.sku_id, completed_assets=0, failed_assets=1)
+
+    next_id = str(uuid4())
+    await store.reserve_image_repair(
+        job_id, str(TENANT_ID), {UUID(asset_id)}, {sku.sku_id: sku}, next_id,
+    )
+    context = (await store.get_job_items(job_id))[0]["generation_context"]
+    first, second = context["repair_history"]
+    assert first == previous_entry
+    assert second == {
+        "id": next_id, "outputs": {"main_image": ["amazon"]}, "instruction": "",
+        "requested_at": second["requested_at"],
+    }
+    assert context["image_attempts"] == historical_context["image_attempts"]
+
+    serialized = GenerationContext.model_validate(context).model_dump(mode="json")
+    assert serialized["repair_history"] == [first, second]
+    retry = nodes.prepare_retry({"generation_context": serialized, "retry_count": 0})
+    assert retry["generation_context"]["repair_history"] == [first, second]
+    assert await store.start_job_item(job_id, sku.sku_id, repair_id=next_id)
+    await store.mark_job_item_retrying(job_id, sku.sku_id, "transient", repair_id=next_id)
+    assert (await store.get_job_items(job_id))[0]["status"] == "repair_retrying"
+    assert await store.start_job_item(job_id, sku.sku_id, repair_id=next_id)
+    fresh_context = GenerationContext(retry_count=1).model_dump(mode="json")
+    await store.save_job_item_context(job_id, sku.sku_id, fresh_context)
+    await store.complete_image_repair(job_id, sku.sku_id, next_id)
+    persisted = (await store.get_job_items(job_id))[0]["generation_context"]
+    assert persisted["repair_history"] == [first, second]
+    assert persisted["repair_request"] == context["repair_request"]
+    assert persisted["retry_count"] == 1
 
 
 @pytest.mark.asyncio
@@ -512,6 +598,7 @@ async def test_missing_selected_photo_is_reported_and_can_be_restored_in_place(c
     assert [(attempt["platform"], attempt["image_calls"]) for attempt in context["image_attempts"]] == [
         ("amazon:feature", 0), ("amazon:closeup", 1),
     ]
+    assert context["repair_history"] == []
     assert generate.await_count == 1
 
     photos["back.png"] = image
@@ -566,6 +653,9 @@ async def test_repair_queue_failure_restores_terminal_counts_and_can_be_retried(
     assert latest["action"] == submitted["action"] == "task_repair_requested"
     assert outcome["action"] == "task_repair_queue_failed" and outcome["failed_assets"] == 1
     assert outcome["repair_id"] == submitted["repair_id"] != latest["repair_id"]
+    assert [(entry["id"], entry["instruction"]) for entry in pending["generation_context"]["repair_history"]] == [
+        (submitted["repair_id"], ""), (latest["repair_id"], ""),
+    ]
 
 
 @pytest.mark.asyncio

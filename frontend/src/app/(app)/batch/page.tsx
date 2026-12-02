@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import {
   AlertTriangle,
@@ -20,6 +20,7 @@ import { AMAZON_BRIEF_PARAM, type ResearchImageBrief } from '@/lib/amazon-resear
 import { AMAZON_IMAGE_ROLES, amazonImageRoles, cleanAmazonImageReferences } from '@/lib/amazon-image-references'
 import { GENERATION_OUTPUT_LABELS, PHOTO_ROLES, PLATFORM_OPTIONS, generationPlan, generationSlotKey, inferMarketFromPlatforms, plannedImageCount, productPhotoRoles, sourceProductFields } from '@/lib/sku-options'
 import { agentDraftStorage, draftStorage, newDraftId, readDrafts, stampDraft, type GenerationDraft, type Priority, type SubmissionReceipt } from '@/lib/generation-drafts'
+import { captureCreativeDefaults, captureImageDefaults, generationDefaultsStorage, readGenerationDefaults, resolveDefaultImageModel, writeGenerationDefaults, type GenerationDefaults } from '@/lib/generation-defaults'
 import { useAuth } from '@/store/auth'
 import { useModels } from '@/hooks/useModels'
 import { BrandImageTemplates } from '@/components/BrandImageTemplates'
@@ -55,20 +56,22 @@ type BatchSubmitPayload = Omit<JobBatchSubmitPayload, 'skus'> & { skus: SkuInput
 
 const DEFAULT_PLATFORM = 'pinduoduo'
 
-const createSku = (): Sku => ({
+const createSku = (defaults?: GenerationDefaults['creative']): Sku => ({
   sku_id: '',
   product_image_url: '',
   product_name: '',
-  category: '',
+  category: '服装',
   target_platforms: DEFAULT_PLATFORM,
   output_types: ['main_image'],
   style_hint: '',
   presentation_mode: 'auto',
   model_preference: 'auto',
+  model_body_type: 'auto',
   market: inferMarketFromPlatforms([DEFAULT_PLATFORM]),
   reference_mode: 'auto',
   ref_sku_id: '',
   inherits_batch_rules: false,
+  ...(defaults ? { ...defaults, market: inferMarketFromPlatforms(defaults.target_platforms.split(',')) } : {}),
 })
 
 function getSkuIssues(sku: Sku): string[] {
@@ -127,6 +130,7 @@ function toSkuInput(draft: GenerationDraft): SkuInput {
     amazon_image_references: references,
     presentation_mode: sku.presentation_mode,
     model_preference: sku.model_preference,
+    model_body_type: sku.model_body_type ?? 'auto',
     market: inferMarketFromPlatforms(targetPlatforms),
     aspect_ratio: draft.aspectRatio,
     image_size: draft.imageSize,
@@ -177,6 +181,7 @@ function draftFromInput(input: SkuInput, batch: BatchSubmitPayload): GenerationD
       amazon_image_references: Object.keys(references).length ? references : undefined,
       presentation_mode: input.presentation_mode || 'auto',
       model_preference: input.model_preference || 'auto',
+      model_body_type: input.model_body_type || 'auto',
       market: input.market || inferMarketFromPlatforms(input.target_platforms),
       reference_mode: input.reference_mode || 'auto',
       reference_fallback: input.reference_fallback,
@@ -198,11 +203,13 @@ export default function BatchPage() {
 }
 
 function BatchWorkspace({ storageKey, userId, tenantId }: { storageKey: string; userId: string; tenantId: string }) {
-  const { imageModels, defaultImageModel } = useModels()
+  const { imageModels, defaultImageModel, loading: modelsLoading } = useModels()
+  const defaultsKey = generationDefaultsStorage(tenantId, userId)
   const [editorId, setEditorId] = useState(newDraftId)
   const [sku, setSku] = useState<Sku>(createSku)
   const [selectedImageModel, setImageModel] = useState<string | null>(null)
-  const imageModel = selectedImageModel ?? defaultImageModel
+  const [editorDefaultModel, setEditorDefaultModel] = useState<string>()
+  const imageModel = selectedImageModel ?? resolveDefaultImageModel(editorDefaultModel, imageModels, defaultImageModel)
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>('auto')
   const [imageSize, setImageSize] = useState<ImageSize>('2K')
   const [priority, setPriority] = useState<Priority>('normal')
@@ -231,6 +238,14 @@ function BatchWorkspace({ storageKey, userId, tenantId }: { storageKey: string; 
   const [unavailableImages, setUnavailableImages] = useState<string[]>([])
   const drafts = draftRecords.filter((draft) => draft.receipt?.state !== 'accepted')
   const acceptedDrafts = draftRecords.filter((draft) => draft.receipt?.state === 'accepted')
+
+  const loadDefaults = useCallback((): GenerationDefaults => {
+    try {
+      return readGenerationDefaults(window.localStorage, defaultsKey)
+    } catch {
+      return {}
+    }
+  }, [defaultsKey])
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
@@ -289,6 +304,11 @@ function BatchWorkspace({ storageKey, userId, tenantId }: { storageKey: string; 
       }).catch(() => setError('原任务配置读取失败。'))
       return
     }
+    const defaults = loadDefaults()
+    setSku(createSku(defaults.creative))
+    setEditorDefaultModel(defaults.image?.imageModel)
+    setAspectRatio(defaults.image?.aspectRatio ?? 'auto')
+    setImageSize(defaults.image?.imageSize ?? '2K')
     const lookup = (documentId: string | null, skuCode: string | null) => {
       const params = new URLSearchParams(documentId ? { document_id: documentId } : { sku_code: skuCode ?? '' })
       return api.get<ReferenceProduct>(`/v1/products/lookup?${params}`)
@@ -308,7 +328,7 @@ function BatchWorkspace({ storageKey, userId, tenantId }: { storageKey: string; 
         ref_image_url: refImageUrl && referenceProductImages(reference).includes(refImageUrl) ? refImageUrl : undefined,
       }))).catch(() => setError('指定参考已不可用，请重新选择参考商品。'))
     }
-  }, [tenantId, userId])
+  }, [loadDefaults, tenantId, userId])
 
   useEffect(() => {
     const loadDrafts = () => {
@@ -354,7 +374,7 @@ function BatchWorkspace({ storageKey, userId, tenantId }: { storageKey: string; 
   }
 
   const editingDraft = drafts.find((draft) => draft.id === (editingDraftId ?? editorId))
-  const editorFrozen = submitting || editingDraft?.receipt?.state === 'unknown'
+  const editorFrozen = !hydrated || submitting || editingDraft?.receipt?.state === 'unknown'
 
   const currentDraft: GenerationDraft = {
     id: editingDraftId ?? editorId,
@@ -371,6 +391,26 @@ function BatchWorkspace({ storageKey, userId, tenantId }: { storageKey: string; 
   }
 
   const currentIssues = getSkuIssues(sku)
+  const saveDefaults = (group: 'creative' | 'image') => {
+    if (editorFrozen) return
+    setError(null)
+    setSuccess(null)
+    const creative = group === 'creative' ? captureCreativeDefaults(sku) : null
+    if (group === 'creative' && !creative) {
+      setError('请至少选择一个目标电商平台，再保存创作默认。')
+      return
+    }
+    try {
+      writeGenerationDefaults(window.localStorage, defaultsKey, creative
+        ? { creative }
+        : { image: captureImageDefaults({ imageModel, aspectRatio, imageSize }) })
+      setSuccess(group === 'image' ? '已保存出图默认：下次新建自动带入模型、比例和画质。'
+        : sku.reference_mode === 'specified' ? '已保存创作默认；指定的参考商品和图片不保存，下次默认自动匹配。'
+          : '已保存创作默认，下次新建自动带入。')
+    } catch {
+      setError('无法保存默认设置，请检查浏览器存储后重试。')
+    }
+  }
   const quoteKey = JSON.stringify([imageModel, sku.target_platforms, sku.output_types, sku.skipped_image_slots, qualityRetries])
   const requestQuote = async () => {
     setQuoteBusy(true)
@@ -417,14 +457,16 @@ function BatchWorkspace({ storageKey, userId, tenantId }: { storageKey: string; 
 
   const addProducts = (products: ReferenceProduct[]) => {
     const existing = new Set(drafts.map((draft) => draft.sku.source_product_id))
+    const defaults = loadDefaults()
+    const model = resolveDefaultImageModel(defaults.image?.imageModel, imageModels, defaultImageModel)
     let added = 0
     for (const product of products) {
       if (!product.document_id || existing.has(product.document_id)) continue
       const id = newDraftId()
       if (persistDraft({
-        id, submissionKey: id, updatedAt: 0, imageModel: defaultImageModel,
-        priority: 'normal', aspectRatio: 'auto', imageSize: '2K',
-        sku: { ...createSku(), ...sourceProductFields(product) },
+        id, submissionKey: id, updatedAt: 0, imageModel: model,
+        priority: 'normal', aspectRatio: defaults.image?.aspectRatio ?? 'auto', imageSize: defaults.image?.imageSize ?? '2K',
+        sku: { ...createSku(defaults.creative), ...sourceProductFields(product) },
       })) added += 1
     }
     setSuccess(`已加入 ${added} 款商品，${products.length - added} 款已在清单中或保存失败。`)
@@ -450,11 +492,13 @@ function BatchWorkspace({ storageKey, userId, tenantId }: { storageKey: string; 
   const currentEstimate = currentPlan.reduce((total, row) => total + row.slots.length, 0)
 
   const resetEditor = () => {
+    const defaults = loadDefaults()
     setEditorId(newDraftId())
-    setSku(createSku())
+    setSku(createSku(defaults.creative))
     setImageModel(null)
-    setAspectRatio('auto')
-    setImageSize('2K')
+    setEditorDefaultModel(defaults.image?.imageModel)
+    setAspectRatio(defaults.image?.aspectRatio ?? 'auto')
+    setImageSize(defaults.image?.imageSize ?? '2K')
     setPriority('normal')
     setMaxCostUsd('')
     setQualityRetries(1)
@@ -677,14 +721,14 @@ function BatchWorkspace({ storageKey, userId, tenantId }: { storageKey: string; 
           <p className="truncate text-xs text-muted-foreground">一次完成一个商品；多个商品放入待生成清单统一提交。</p>
         </div>
         <Button type="button" variant="outline" size="sm" onClick={() => setDraftManagerOpen(true)}><ListChecks className="mr-1.5 h-4 w-4" />待生成 {drafts.length}</Button>
-        {hydrated && !submitting && <div><ReferenceProductPicker value="" purpose="source" onSelect={() => undefined} onSelectMany={addProducts} /></div>}
-        <Button type="button" variant="outline" size="sm" onClick={resetEditor}><PackagePlus className="mr-1.5 h-4 w-4" />新建商品</Button>
+        {hydrated && !submitting && !modelsLoading && <div><ReferenceProductPicker value="" purpose="source" onSelect={() => undefined} onSelectMany={addProducts} /></div>}
+        <Button type="button" variant="outline" size="sm" disabled={!hydrated} onClick={resetEditor}><PackagePlus className="mr-1.5 h-4 w-4" />新建商品</Button>
       </header>
 
       {error && <div role="alert" className="shrink-0 rounded-md border border-destructive/40 px-3 py-2 text-sm text-destructive">{error}</div>}
       {storageError && <div role="alert" className="shrink-0 rounded-md border px-3 py-2 text-sm text-muted-foreground">{storageError}</div>}
       {success && (
-        <div className="fixed right-4 top-20 z-50 flex max-w-md flex-wrap items-center gap-3 rounded-md border border-emerald-500/30 bg-background px-4 py-3 text-sm shadow-lg">
+        <div role="status" className="pointer-events-none fixed right-4 top-20 z-50 flex max-w-md flex-wrap items-center gap-3 rounded-md border border-emerald-500/30 bg-background px-4 py-3 text-sm shadow-lg">
           <CheckCircle2 className="h-4 w-4 text-emerald-600" />
           <span>{success}</span>
         </div>
@@ -706,14 +750,14 @@ function BatchWorkspace({ storageKey, userId, tenantId }: { storageKey: string; 
             </div>
 
             <fieldset disabled={editorFrozen} className="grid shrink-0 gap-2 border-b bg-muted/[0.06] p-2 sm:grid-cols-2 xl:grid-cols-4">
-              <div className="space-y-1"><Label>图片模型</Label><Select value={imageModel} onValueChange={setImageModel}><SelectTrigger className="h-9"><SelectValue /></SelectTrigger><SelectContent>{imageModels.map((model) => <SelectItem key={model.alias} value={model.alias}>{model.label}</SelectItem>)}</SelectContent></Select></div>
+              <div className="space-y-1"><div className="flex items-center justify-between gap-2"><Label>图片模型</Label><Button type="button" variant="outline" size="sm" className="h-6 px-2 text-xs" disabled={modelsLoading} aria-label="将模型、比例和画质设为默认" title="保存当前模型、比例和画质，下次新建时自动带入" onClick={() => saveDefaults('image')}>设为默认</Button></div><Select value={imageModel} onValueChange={setImageModel}><SelectTrigger className="h-9"><SelectValue /></SelectTrigger><SelectContent>{imageModels.map((model) => <SelectItem key={model.alias} value={model.alias}>{model.label}</SelectItem>)}</SelectContent></Select></div>
               <div className="space-y-1"><Label>图片比例</Label><Select value={aspectRatio} onValueChange={(value) => setAspectRatio(value as AspectRatio)}><SelectTrigger className="h-9"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="auto">跟随平台规则</SelectItem><SelectItem value="1:1">1:1 方图</SelectItem><SelectItem value="3:4">3:4 竖版</SelectItem><SelectItem value="4:5">4:5 竖版</SelectItem><SelectItem value="9:16">9:16 长竖版</SelectItem><SelectItem value="16:9">16:9 横版</SelectItem><SelectItem value="4:1">4:1 横幅</SelectItem><SelectItem value="1:4">1:4 长竖幅</SelectItem></SelectContent></Select></div>
-              <div className="space-y-1"><Label>生成质量</Label><Select value={imageSize} onValueChange={(value) => setImageSize(value as ImageSize)}><SelectTrigger className="h-9"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="1K">1K 预览</SelectItem><SelectItem value="2K">2K 默认</SelectItem><SelectItem value="4K">4K 高清</SelectItem></SelectContent></Select></div>
+              <div className="space-y-1"><Label>生成质量</Label><Select value={imageSize} onValueChange={(value) => setImageSize(value as ImageSize)}><SelectTrigger className="h-9"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="1K">1K 预览</SelectItem><SelectItem value="2K">2K 标准</SelectItem><SelectItem value="4K">4K 高清</SelectItem></SelectContent></Select></div>
               <div className="space-y-1"><Label>任务优先级</Label><Select value={priority} onValueChange={(value) => setPriority(value as Priority)}><SelectTrigger className="h-9"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="low">低</SelectItem><SelectItem value="normal">普通</SelectItem><SelectItem value="high">高</SelectItem></SelectContent></Select></div>
             </fieldset>
 
             <fieldset disabled={editorFrozen} className="min-h-0 min-w-0 flex-1 overflow-y-auto p-2">
-              <SkuForm key={editingDraftId ?? editorId} sku={sku} index={0} canRemove={false} onChange={(next) => { if (!editorFrozen) setSku(next) }} onRemove={() => undefined} embedded showGenerationSettings singleScreen />
+              <SkuForm key={editingDraftId ?? editorId} sku={sku} index={0} canRemove={false} onChange={(next) => { if (!editorFrozen) setSku(next) }} onRemove={() => undefined} onSaveCreativeDefaults={() => saveDefaults('creative')} embedded showGenerationSettings singleScreen />
               <BrandImageTemplates scope={`${tenantId}:${userId}`} settings={{
                 model: imageModel ?? defaultImageModel, aspectRatio, size: imageSize,
                 target_platforms: sku.target_platforms, output_types: sku.output_types,
@@ -787,16 +831,22 @@ function BatchWorkspace({ storageKey, userId, tenantId }: { storageKey: string; 
             {!!selectionQuotes.length && <p role="status" className="mt-2">有报价 {knownQuotes.length} 款，预估 USD {selectionMinimum}–{selectionMaximum}。费用未知 {unknownQuotes} 款。待核实或缺少内容的草稿 {selectedDrafts.length - quotableDrafts.length} 款。质检费用未计入，最多 {selectionQuotes.reduce((total, quote) => total + quote.maximum_output_audits, 0)} 次单图质检。</p>}
           </details>}
           {success && <p role="status" className="text-sm">{success}</p>}
-          <div className="grid max-h-[52dvh] gap-2 overflow-y-auto py-1 sm:grid-cols-2">
+          <div className="grid max-h-[52dvh] gap-2 overflow-y-auto py-1 sm:grid-cols-2" aria-label="待生成商品">
             {drafts.map((draft) => draftCard(draft, false))}
-            {drafts.length === 0 && acceptedDrafts.length === 0 && <p className="col-span-full p-4 text-sm text-muted-foreground">还没有待生成商品。</p>}
-            {acceptedDrafts.map((draft) => draft.receipt?.state === 'accepted' && (
-              <div key={draft.id} className="flex items-center justify-between gap-2 rounded-lg border p-2.5 text-sm">
-                <span>{draft.sku.sku_id} · 已受理</span>
-                <Link href={`/tasks?jobId=${draft.receipt.jobId}`} className="shrink-0 text-primary underline">查看任务</Link>
-              </div>
-            ))}
+            {drafts.length === 0 && <p className="col-span-full p-4 text-sm text-muted-foreground">当前没有待生成商品。已受理的任务已移到下方历史记录，不会再次提交。</p>}
           </div>
+          {acceptedDrafts.length > 0 && <details className="rounded-md border p-2 text-sm">
+            <summary className="cursor-pointer select-none font-medium">历史记录（{acceptedDrafts.length}）· 已受理任务</summary>
+            <p className="mt-2 text-xs text-muted-foreground">默认收起。展开可查看本地保留的已受理任务，并进入任务详情；历史任务不会加入当前待生成清单。</p>
+            <ul className="mt-2 max-h-48 space-y-2 overflow-y-auto">
+              {acceptedDrafts.map((draft) => draft.receipt?.state === 'accepted' && (
+                <li key={draft.id} className="flex items-center justify-between gap-2 rounded-lg border p-2.5">
+                  <span className="min-w-0 truncate">{draft.sku.sku_id || '未命名 SKU'} · {draft.sku.product_name || '未命名商品'} · 已受理</span>
+                  <Link href={`/tasks?jobId=${draft.receipt.jobId}`} className="shrink-0 text-primary underline">查看任务</Link>
+                </li>
+              ))}
+            </ul>
+          </details>}
           <div className="flex items-center justify-between border-t pt-3">
             <label className="flex cursor-pointer items-center gap-2 text-sm text-muted-foreground"><input type="checkbox" checked={drafts.length > 0 && selectedDrafts.length === drafts.length} onChange={(event) => setSelectedDraftIds(event.target.checked ? drafts.map((draft) => draft.id) : [])} className="h-4 w-4 rounded border-input accent-primary" />已选 {selectedDrafts.length} 个，共生成 {selectedDrafts.reduce((sum, draft) => sum + plannedImageCount(draft.sku.target_platforms, draft.sku.output_types, draft.sku.skipped_image_slots), 0)} 张</label>
             <Button type="button" disabled={submitting || bulkQuoteBusy || selectedDrafts.length === 0} onClick={submitSelection}>{submitting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}提交生成</Button>

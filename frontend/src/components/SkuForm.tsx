@@ -33,7 +33,7 @@ import {
   sourceProductFields,
   STYLE_PRESETS,
 } from '@/lib/sku-options'
-import type { AmazonImageReferences, ModelPreference, OutputType, PresentationMode, ProductPhotoRole, ProductPhotoSelection, ReferenceMode } from '@/types/job'
+import type { AmazonImageReferences, ModelBodyType, ModelPreference, OutputType, PresentationMode, ProductPhotoRole, ProductPhotoSelection, ReferenceMode } from '@/types/job'
 
 export type Sku = {
   sku_id: string
@@ -52,6 +52,7 @@ export type Sku = {
   amazon_image_references?: AmazonImageReferences
   presentation_mode: PresentationMode
   model_preference: ModelPreference
+  model_body_type: ModelBodyType
   market: string
   reference_mode: ReferenceMode
   reference_fallback?: 'auto' | 'strict'
@@ -69,6 +70,7 @@ type SkuFormProps = {
   canRemove: boolean
   onChange: Dispatch<SetStateAction<Sku>>
   onRemove: () => void
+  onSaveCreativeDefaults?: () => void
   embedded?: boolean
   showGenerationSettings?: boolean
   singleScreen?: boolean
@@ -80,6 +82,7 @@ export function SkuForm({
   canRemove,
   onChange,
   onRemove,
+  onSaveCreativeDefaults,
   embedded = false,
   showGenerationSettings = true,
   singleScreen = false,
@@ -415,9 +418,12 @@ export function SkuForm({
             </div>
 
             <div className="space-y-2 xl:col-span-9">
-              <div className="flex items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <Label>目标电商平台</Label>
-                <span className="text-[11px] text-muted-foreground">目标市场按平台自动匹配</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] text-muted-foreground">目标市场按平台自动匹配</span>
+                  {onSaveCreativeDefaults && <Button type="button" variant="outline" size="sm" className="h-6 px-2 text-xs" aria-label="将创作选项设为默认" title="保存平台、输出类型、展示方式、模特偏好、场景风格和参考方式" onClick={onSaveCreativeDefaults}>设为默认</Button>}
+                </div>
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {PLATFORM_OPTIONS.map((platform) => (
@@ -450,17 +456,30 @@ export function SkuForm({
                 </Select>
               </div>
               {sku.presentation_mode !== 'product_only' && (
-                <div className="space-y-2">
-                  <Label>模特偏好</Label>
-                  <Select value={sku.model_preference} onValueChange={(value) => update({ model_preference: value as ModelPreference })}>
-                    <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="auto">自动匹配</SelectItem>
-                      <SelectItem value="female">女模特</SelectItem>
-                      <SelectItem value="male">男模特</SelectItem>
-                      <SelectItem value="no_face">不露脸</SelectItem>
-                    </SelectContent>
-                  </Select>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <div className="space-y-2">
+                    <Label>模特偏好</Label>
+                    <Select value={sku.model_preference} onValueChange={(value) => update({ model_preference: value as ModelPreference })}>
+                      <SelectTrigger><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="auto">自动匹配</SelectItem>
+                        <SelectItem value="female">女模特</SelectItem>
+                        <SelectItem value="male">男模特</SelectItem>
+                        <SelectItem value="no_face">不露脸</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-2">
+                    <Label>模特体型</Label>
+                    <Select value={sku.model_body_type ?? 'auto'} onValueChange={(value) => update({ model_body_type: value as ModelBodyType })}>
+                      <SelectTrigger><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="auto">自动</SelectItem>
+                        <SelectItem value="standard">标准</SelectItem>
+                        <SelectItem value="plus_size">大码</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
                 </div>
               )}
             </div>

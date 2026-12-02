@@ -12,6 +12,7 @@
 | 亚马逊榜单参考图导入 | 「爆款商品库 → 导入商品 → 亚马逊导入」粘贴美国站 Best Sellers 榜单或单品详情链接。按排名选择前 N 件或逐件勾选；悬停缩略图可放大，展开详情图库可逐图勾选、全选最多 10 张并指定封面。选图自动勾选对应商品，仅提交所选内容。 | [选图界面](../frontend/src/components/AmazonProductImport.tsx) · [公开页读取](../mediaforge/rag/amazon_product_import.py) · [解析用例](../tests/test_amazon_product_import_preview.py) · [验收](#商品导入与恢复) |
 | 商品自定义显示名与备注 | 在商品库详情分别编辑企业私有商品的显示标题和辨认备注。标题用于商品卡片、详情与检索；备注显示在卡片销量下方，也可搜索。SKU、来源与商品描述保持独立，字段留空可清除。 | [商品库编辑](<../frontend/src/app/(app)/products/page.tsx>) · [商品标题及备注 API](../mediaforge/gateway/routers/products.py) · [显示名迁移](../alembic/versions/20261201_0100_add_product_display_title.py) · [备注迁移](../alembic/versions/20261201_0200_add_product_note.py) · [租户隔离与数据保留测试](../tests/test_product_delete.py) |
 | 商品原图排序与跳过图位 | 「图片创作 → 自有商品补充照片」上传或从当前商品相册选取同色的正面、背面和细节图。换款后核对新商品颜色并补齐各图位仍需要的照片。开跑前读取指定原图，原图失效时仅受影响图位失败，并提示缺失的照片角色。任务审图按版本回显实际使用的原图和顺序。 | [图片表单](../frontend/src/components/SkuForm.tsx) · [商品相册选图](../frontend/src/components/SkuCatalogPhotos.tsx) · [图位模型](../mediaforge/models/job.py) · [生成与质检](../mediaforge/workers/image/base.py) · [Worker 回归](../tests/test_image_workers.py) · [任务回归](../tests/test_tasks_list.py) |
+| 生成图库与复色补图 | 「图片创作」下方的「图库」按工作区展示成功生成图和复色图，可搜索、筛选、翻历史。手动多选同一 SKU 的普通生成图发起批量复色；跨任务须确认是同一实际商品，复色图仅可查看或下载。每色先试色、人工通过后逐色补图，再审图定稿、按色导出或追加到已有私有 SKU 相册。爆款参考图、上传实拍和商品库相册图不能作为复色底图。 | [图库页面](<../frontend/src/app/(app)/gallery/page.tsx>) · [图库 API](../mediaforge/gateway/routers/gallery.py) · [复色组件](../frontend/src/components/RecolorWorkflow.tsx) · [复色 API](../mediaforge/gateway/routers/recolor.py) · [来源校验](../mediaforge/db/recolor_store.py) · [生成输入](../mediaforge/orchestrator/recolor.py) · [回归测试](../tests/test_recolor.py) · [操作流程](#复色补图) |
 | 商品可见性管理 | 在商品库隐藏本企业的公共参考条目，可在「已隐藏」恢复。企业私有商品提供删除操作。 | [商品 API](../mediaforge/gateway/routers/products.py) · [隐藏、恢复和删除测试](../tests/test_product_delete.py) |
 | 亚马逊调研 | 从工作台或侧栏打开「亚马逊调研」。顶部可切换市场调研、调研工具、定时监控与运营技能；页头提供历史记录和 Amazon 美国站入口。市场调研的选填参数集中在「补充调研条件」。单品、类目和店铺共用可恢复任务与历史。单品采集商品详情、最多 5 个搜索词、最多 4 个候选详情和六组公开评论；查看九个 REQ 专题、证据和下载，编辑成本/Listing/图片需求并串联图片创作。数据不足时相应项标为未知。品牌店铺提交一个美国站链接即可识别首页并逐页采集，查看来源、状态、产品组合、价格带、归档、新品样本变化与公开竞品，核对销量与营收情景、生命周期、价带和增长机会，展开同配色尺码。可下载带采样范围的逐栏目快照，从「历史记录」恢复或重试失败项。 | [调研页面](<../frontend/src/app/(app)/research/page.tsx>) · [任务模型](../mediaforge/models/amazon_product.py) · [任务 API](../mediaforge/gateway/routers/amazon_research.py) · [单品编排](../mediaforge/orchestrator/amazon_product.py) · [商品采集](../mediaforge/rag/amazon_product_collection.py) · [专题规则](../mediaforge/workers/amazon_product_analysis.py) · [财务规则](../mediaforge/workers/amazon_product_finance.py) · [采集样本](../tests/test_amazon_product_collection.py) · [任务状态样本](../tests/test_amazon_product_runs.py) · [店铺编排](../mediaforge/orchestrator/amazon_research.py) · [栏目采集](../mediaforge/rag/amazon_store_collection.py) · [采集与恢复测试](../tests/test_amazon_store_depth.py)。按[调研流程](#亚马逊调研)复核站点入口、REQ-021–029 与 REQ-001。 |
 | 单品评论、财务复算与媒体审阅（REQ-024／025／027） | 补录授权评论，查看带原文的使用场景、差评优先级和评论变体证据。在成本专题补录参数并用当前快照复算。在媒体专题播放视频，保存人工观察、评分与实测尺寸，或记录无法查看的原因。 | [评论表单](../frontend/src/components/research/AmazonAuthorizedReviewFields.tsx) · [专题报告](../frontend/src/components/research/AmazonProductReport.tsx) · [媒体审阅](../frontend/src/components/research/AmazonMediaReview.tsx) · [快照写入](../mediaforge/db/amazon_research_store.py) · [验收](#单品评论财务复算与媒体审阅) |
@@ -23,14 +24,14 @@
 | 亚马逊定时监控（REQ-065、071、078、091） | 「亚马逊调研 → 定时监控」可设价格、BSR、关键词位置的变化阈值和数据过期时间，从变化记录进入对应传回的样本。 | [页面组件](../frontend/src/components/research/AmazonMonitor.tsx) · [采样及阈值](../mediaforge/db/amazon_monitor_store.py) · [操作与验收](#亚马逊定时监控) |
 | 调研图片需求 | 在单品报告保存文字、自有目标 SKU 及选定的参考图。交接记录按账号与来源版本保存，可在调研工作区或创作页找回。 | [需求存储](../mediaforge/db/research_image_brief_store.py) · [调研页面](<../frontend/src/app/(app)/research/page.tsx>) · [隔离与刷新测试](../tests/test_amazon_product_runs.py) |
 | 调研候选与财务版本 | 在调研报告保存 ASIN，在候选清单核对各来源、负责人、决定和自有 SKU。在单品成本专题复算后查看最近 20 次的假设与结果变化。 | [候选清单](../frontend/src/components/research/AmazonCandidates.tsx) · [候选存储](../mediaforge/db/research_workspace_store.py) · [财务版本](../mediaforge/db/amazon_research_store.py) · [调研测试](../tests/test_amazon_product_runs.py) |
-| 图片创作与拼多多默认值 | 空白表单默认选中拼多多，支持切换平台。亚马逊调研入口预选 Amazon、主图和详情图，创作页顶部显示带入的参考图数量、各图位预览和借鉴要求，纯文字带入也显示 0 张。通过 `POST /api/v1/batch/submit` 提交异步任务，复用任务时恢复原配置。 | [创作入口](<../frontend/src/app/(app)/batch/page.tsx>) · [表单预览](../frontend/src/components/SkuForm.tsx) · [逐图选择](../frontend/src/components/research/AmazonGalleryReferences.tsx) · [参考图下载](../mediaforge/workers/image/amazon_reference.py) · [批量提交 API](../mediaforge/gateway/routers/batch.py)。按[调研流程](#亚马逊调研)核对带入、复用和失败处理。 |
+| 图片创作、模特体型与个人默认设置 | 「图片创作」可分别设置女/男/不露脸偏好与自动/标准/大码体型；大码在生成提示中要求保留原服装腰头、裆位、裤腿宽度和垂坠，并在图像审核中检查体型一致性。无法可靠判定时仍需人工核验或重做，不保证模型每次精确复现。新建 SKU 类目默认「服装」；旧草稿、复用任务和历史「服饰」值保持原样。创作默认仅对当前浏览器新建商品生效。 | [创作入口](<../frontend/src/app/(app)/batch/page.tsx>) · [表单](../frontend/src/components/SkuForm.tsx) · [生成与质检](../mediaforge/workers/image/base.py) · [默认设置](../frontend/src/lib/generation-defaults.ts) · [前端回归](../frontend/tests/generation-defaults.test.cjs) · [Worker 回归](../tests/test_image_workers.py) · [个人默认设置验收](#图片创作个人默认设置)。按[调研流程](#亚马逊调研)核对逐图带入与复用。 |
 | 工作台与任务详情 | 在工作台查看七天统计、需要处理的任务及采样范围。「全部任务」按 SKU、平台、状态和日期筛选，进入详情查看逐项进度，也可暂停、继续或取消还未执行的项目。 | [工作台](<../frontend/src/app/(app)/dashboard/page.tsx>) · [任务详情](<../frontend/src/app/(app)/tasks/page.tsx>) · [任务 API](../mediaforge/gateway/routers/tasks.py) · [任务测试](../tests/test_tasks_list.py) |
 | 原图审阅与交付 | 在任务详情打开「人工审图」，对照商品原图，填写审图理由并为每个图位选定交付版本。可按 SKU、平台筛选打包，包内按图位命名，清单记录缺项。 | [审图页面](../frontend/src/components/TaskImageReview.tsx) · [审图 API](../mediaforge/gateway/routers/task_review.py) · [素材验收](#人工审图与交付) |
 | 生成依据、模型对照与品牌模板 | 在审图弹窗核对该版本的实际模型、尺寸、图位规则和提示来源。在已结束任务中输入同组商品的任务编号，比较首轮通过、保真错误、耗时和估算。在「图片创作 → 品牌模板」保存、应用或移除账号内的生成设置。 | [图片 Worker](../mediaforge/workers/image/base.py) · [模型对照](../frontend/src/components/TaskModelComparison.tsx) · [品牌模板](../frontend/src/components/BrandImageTemplates.tsx) · [素材验收](#人工审图与交付) |
-| 单图补生成 | 在「失败原因」选择失败图，或在「人工审图」把当前版本标为「需修图」，由运营或管理员提交该图位的修改要求。新旧版本可对照，其他图位的定稿继续可交付。 | [失败处理组件](../frontend/src/components/TaskFailureSummary.tsx) · [审图入口](../frontend/src/components/TaskImageReview.tsx) · [补生成测试](../tests/test_tasks_list.py) |
+| 单图补生成 | 在「失败原因」选择失败图，或在「人工审图」把当前版本标为「需修图」，由运营或管理员提交该图位的修改要求。补生成时可查看上一轮要求、带入编辑，并对照更早要求及系统提示词。其他图位的定稿继续可交付。 | [失败处理组件](../frontend/src/components/TaskFailureSummary.tsx) · [审图入口](../frontend/src/components/TaskImageReview.tsx) · [历史回显测试](../frontend/tests/task-repair-history.test.cjs) · [补生成测试](../tests/test_tasks_list.py) |
 | 图片生成服务切换 | 在「设置 → 图片生成服务」保存服务配置并切换启用项。选定模型和宽高比后，点「读取模型列表并检查能力」，核对档位、请求尺寸及参考图的目录声明，再复核当前启用配置和受影响的别名。 | [图片服务设置](../frontend/src/components/ImageProviderSettings.tsx) · [图片服务 API](../mediaforge/gateway/routers/image_provider.py) · [模型与规则来源](#模型与规则来源) · [图片服务测试](../tests/test_image_provider.py) |
 | 智能助手 | 对话检索参考图，按确认卡片核对图位和预估费用，也可将配置带到创作表单编辑。确认失败时查找原任务回执。 | [助手 API](../mediaforge/gateway/routers/agent.py) · [助手工具](../mediaforge/orchestrator/agent_tools.py) · [任务确认测试](../tests/test_agent_production_controls.py) |
-| 逐项回执与批量预算 | 创作页选择多条草稿，预检、应用模板，估算已报价的图片费用和未知款数。填写合计预算后服务端按每条分配的图片上限重新校验。刷新可查原回执。 | [创作页](<../frontend/src/app/(app)/batch/page.tsx>) · [提交和报价 API](../mediaforge/gateway/routers/batch.py) · [队列恢复](../mediaforge/orchestrator/dispatcher.py) |
+| 逐项回执与批量预算 | 「待生成」只提交当前勾选的草稿，并估算已报价的图片费用和未知款数。已受理的任务移入默认收起的「历史记录」，可打开详情，不会重复提交。填写合计预算后服务端按每条分配的图片上限重新校验。刷新可查原回执。 | [创作页](<../frontend/src/app/(app)/batch/page.tsx>) · [提交和报价 API](../mediaforge/gateway/routers/batch.py) · [队列恢复](../mediaforge/orchestrator/dispatcher.py) |
 | 任务异常与管理员排障 | 在「任务列表 → 待处理任务」定位异常 SKU，在任务详情补图并打开「异常处理记录」查看提交、入队失败、补图结果或关联的 SKU 重试。管理员可下载任务诊断，在设置页核对迁移、存图和索引。验收时核对成功恢复后待办移出、刷新后仍保留历史。 | [任务 API](../mediaforge/gateway/routers/tasks.py) · [任务状态与审计](../mediaforge/db/job_store.py) · [失败排查](#失败排查顺序) · [任务测试](../tests/test_tasks_list.py) |
 | 免计费演示与工作区角色 | 工作台打开合成服装样例，使用同一审图和交付入口。管理员在「设置 → 工作区角色」分配运营或审图职责。 | [演示编排](../mediaforge/orchestrator/onboarding.py) · [角色设置](../frontend/src/components/WorkspaceRoles.tsx) · [演示与交付权限测试](../tests/test_tasks_list.py) |
 | 备份和恢复 | 管理员在维护窗口保留 PostgreSQL 与 MinIO 的成套快照，在隔离目标按商品、相册和任务版本复核。 | [备份恢复步骤](#备份与恢复) · [Windows 启动和诊断](../scripts/mediaforge.ps1) |
@@ -324,6 +325,16 @@ REQ-065、071、078、091 的手动样本分析可继续使用。自动采集见
 - 本地 Edge 使用固定 Amazon 响应验证两类监控、暂停恢复、价格与评分数变动、BSR 曲线、JSON 导出、刷新后持久化和删除。Celery Beat 通过内存代理派发配置项，由 `low` Worker 执行入口。Alembic 已生成 PostgreSQL 正反向 SQL，真实 PostgreSQL/Redis 部署联调待验收。
 - 美国站公开页 `B0DMT1FFQF` 单次实测读到页面价 USD 26.39、标价 USD 39.99、884 个评分、优惠文字和两个类目排名；未读到可确认的购买框报价。采样值会随页面变化。
 
+## 复色补图
+
+1. 先在「图片创作」用自有商品照片创作任务，并可选择爆款参考图。任务结束后进入「图库」，手动勾选四张同一 SKU 的普通生成图，可跨生成任务选择。核对每张选中卡片均高亮，筛选后选择仍保留，并可单张移除。点击「批量复色（4 张）」，确认四张均已勾选；跨任务时须确认这些图确实属于同一实际商品，同 SKU 不自动全选。爆款参考只用于构图、灯光与氛围；演示任务、失败素材、视频、商品库图片及外部 URL 均不可作为复色底图。提交后保存底图、各自来源任务及目标色参考的快照。
+2. 每个尚有缺图的目标色先生成一张试色。试色状态独立于交付图审核；只有最新输入版本对应的试色通过人工审核，后端才允许生成其余图位。例如四张图一起换红色时，只上传一次红色参考，选一张试色；点击「试色通过并定稿本图」后，补图只提交另外三张，并沿用同一获批试色。重复提交不新增图位；全部图位已有目标色实拍时无需试色或生成。
+3. 交付图均从图库选定的自家款生成资产 ID 对应的原文件生成，使用目标色参考及当前获批试色图辅助，不串用爆款参考或上一个生成角度。来源任务、生成图位和 SKU 由服务端重新校验，客户端不能提交 URL 来冒充源图。失败或退回结果保留版本，人工按图位重做；输入失效、任务超时和队列重复投递通过持久化状态和租户范围幂等键控制。Celery Beat 每分钟分发持久队列，失效租约转为可人工核对的失败，不自动重放未知计费结果。
+4. 按颜色对照源图、参考、版本及实拍/复色图。只有人工定稿版本可正式交付；按色导出 ZIP，`manifest.json` 记录颜色、图位、来源、版本及获批试色关联，部分下载明确列出缺项。入库仅追加到用户选择的同工作区私有商品相册；商品图来源元数据标记为复色生成，图片创作选相册时提示核对。旧商品未标记来源的照片不推断为复色或已核实实拍。
+5. 当前质量质检仍须人工执行，不以模型调用成功代表颜色或细节准确。试产先固定授权样本（至少正面、背面和面料特写；覆盖三个颜色及最浅色），记录首轮通过、返工、失败与缺项。模拟服务测试不能替代真实 SKU 出图验收；纹理或走线在原图不可辨认时不得当作真实细节补造。
+
+**发布与回退。** [复色迁移](../alembic/versions/20261202_0100_add_recolor.py) `mfrecolor01` 新增复色任务、版本、操作记录及商品相册来源字段。新环境先执行 `alembic upgrade head`，再更新 API、监听 `low` 和 `normal` 的 Celery Worker、Beat 及前端。发布后检查 `/ready`、Worker 是否在线，以及图库能否加载；用授权样本验证试色门禁、同 SKU 跨任务选图和交付。回退应用版本前暂停提交并处理在途复色任务，保留数据库和对象存储。不要为了回退代码直接降级该迁移：降级会删除复色记录和商品图来源字段，且不会自动清理对象存储。
+
 ## 图片生成与失败处理
 
 ```mermaid
@@ -348,8 +359,16 @@ flowchart TD
 3. 在「自有商品补充照片」上传同色的正面、背面及细节图，也可从已选商品的相册逐张指定用途。可移除已选照片，图位仍需要该照片时会提示补图。换款时带入新记录的封面和颜色，清空上一款的补充照片与必保细节，保留图位选图顺序和跳过设置。进行中的旧商品上传回执不会写入新商品。为各图位选取并排序，首张提供商品视角，后续照片供生成与质检核对可见细节，风格参考排在自有照片之后。未选择时使用封面。缺图时补齐或跳过图位，预检要求每款至少保留一个图位。报价、任务执行和交付均按保留图位计算。[图片 Worker](../mediaforge/workers/image/base.py)执行质检和导出检查，质检退回时按允许的重试次数定点重做并记录各版的原图、参考、模型及规则版本。
 4. 图片 Worker 在调用图片模型前读取并解码图位指定的原图，生成和质检共用这次读取。分阶段生成在创建场景前也检查该阶段用到的封面。原图无法读取时，该图位记录失败照片角色和 0 次出图调用，其他图位继续执行。SKU 的失败原因为原图不可用时，任务中心将其归为「缺少原图」。恢复同一张原图后，在任务详情的「失败原因」补生成受影响的图位。需要更换照片时，从任务详情选择「沿用配置再次生成」，回到创作页重新选图。
 5. 任务详情的「失败原因」支持补生成单张或全部可补生成的失败图，可填写修改要求。`POST /api/v1/tasks/{job_id}/repair-images` 将指定输出放回原任务，已成功的图保持可用。任务级「重试」调用 `/retry`，按可重试 SKU 创建关联的新任务。 [失败原因组件](../frontend/src/components/TaskFailureSummary.tsx) · [任务接口](../mediaforge/gateway/routers/tasks.py)
+   - 补生成历史按 SKU、输出类型及完整图位记录。切换同一 SKU 的两个详情图位，核对各自的上一轮要求，点「带入上一轮要求」后可编辑；已有输入时取消替换应保留原文。「补生成全部」可逐图查看，不自动填入某张图的要求。空要求照常记录，旧任务只显示仍能匹配的记录。系统提示词单列为生成尝试快照，不与人工要求强行逐轮对应。
+   - 补生成要求保存在原 SKU 的 `generation_context.repair_history`，不改变队列协议、不单独要求迁移。未新增绕过机器质检的定稿入口；有文件的失败图仍可从「查看失败图 → 下载」获取，但不可按定稿导出。
 
 工作台的「需要处理」区域中，点击任务旁的「隐藏」会收起这条提醒并更新数量，全部隐藏后会收起整个区域。隐藏按任务 ID 记录在当前浏览器中，刷新后仍有效。任务还可从工作台的「全部任务」查看和处理。
+
+### 图片创作个人默认设置
+
+1. 在「目标电商平台」和「图片模型」旁分别点击「设为默认」。前者保存平台、输出、展示方式、模特偏好、模特体型、场景与风格及参考模式；后者只保存模型、比例、画质。两组可独立覆盖，按工作区和账号保存在当前浏览器，清除浏览器站点数据后恢复系统默认。模特体型默认自动；选标准或大码且展示方式为自动时会要求模特上身。明确选择纯商品展示时不显示模特，也不对不可见体型打分。
+2. 选择 Amazon 和详情图、一个风格及「不使用爆款库参考」，保存创作默认。再选模型、比例、4K，保存出图默认。点击「新建商品」、刷新页面或从商品库新加商品，核对两组设置均带入，新 SKU 类目默认「服装」。在当前表单临时更改选项但不保存默认，再新建时仍使用上次保存的值。模型不再可选时回退到系统默认模型。
+3. 保存创作默认时不保存 SKU、原图、必保细节、跳过图位或指定爆款商品和图片；当参考模式为「指定爆款商品」时，新建默认回到自动匹配。打开已有草稿、带入调研需求、助手配置或复用任务，核对原有设置和历史类目值不被个人默认覆盖；显式从商品库带入的指定参考图仍以该次选择为准。用测试覆盖旧默认记录缺少 `model_body_type` 时回退为自动，以及大码选项与性别偏好独立保存。真实生成后还需人工核对大码体型和原款结构，不以模拟质检代替出图验收。
 
 ### 人工审图与交付
 

@@ -15,7 +15,11 @@ def create_celery() -> Celery:
         "mediaforge",
         broker=broker_url,
         backend=broker_url,
-        include=["mediaforge.orchestrator.tasks", "mediaforge.orchestrator.maintenance"],
+        include=[
+            "mediaforge.orchestrator.tasks",
+            "mediaforge.orchestrator.maintenance",
+            "mediaforge.orchestrator.recolor_tasks",
+        ],
     )
 
     app.conf.update(
@@ -33,6 +37,7 @@ def create_celery() -> Celery:
         task_routes={
             "mediaforge.orchestrator.tasks.process_sku": {"queue": "normal"},
             "mediaforge.orchestrator.maintenance.*": {"queue": "low"},
+            "mediaforge.orchestrator.recolor_tasks.dispatch_queued": {"queue": "low"},
         },
         # Worker
         worker_concurrency=settings.celery_concurrency,
@@ -48,6 +53,11 @@ def create_celery() -> Celery:
         enable_utc=True,
         # Beat schedule
         beat_schedule={
+            "dispatch-recolor": {
+                "task": "mediaforge.orchestrator.recolor_tasks.dispatch_queued",
+                "schedule": crontab(minute="*"),
+                "options": {"expires": 55},
+            },
             "process-product-imports": {
                 "task": "mediaforge.orchestrator.maintenance.process_product_imports",
                 "schedule": crontab(minute="*"),

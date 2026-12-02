@@ -21,7 +21,8 @@ export function sourceProductFields(product: ReferenceProduct) {
 }
 
 export const CATEGORY_OPTIONS: Option[] = [
-  { value: '服饰', label: '服饰' },
+  { value: '服装', label: '服装' },
+  { value: '服饰', label: '服饰（历史类目）' },
   { value: '鞋靴', label: '鞋靴' },
   { value: '箱包', label: '箱包' },
   { value: '配饰', label: '配饰（首饰/手表/眼镜）' },
