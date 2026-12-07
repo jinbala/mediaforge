@@ -303,6 +303,7 @@ export default function ResearchPage() {
   const [serverHistory, setServerHistory] = useState<AmazonRunSummary[]>([])
   const [historyBusy, setHistoryBusy] = useState(false)
   const [hasOlder, setHasOlder] = useState(false)
+  const [historyCursor, setHistoryCursor] = useState<{ created_at: string; id: string } | null>(null)
   const [historyError, setHistoryError] = useState('')
   const activeMode = modes.find((item) => item.value === mode) ?? modes[0]
 
@@ -406,12 +407,16 @@ export default function ResearchPage() {
     }
   }
 
-  async function loadServerHistory(before?: string) {
+  async function loadServerHistory(cursor?: { created_at: string; id: string }) {
     setHistoryBusy(true)
     setHistoryError('')
     try {
-      const items = await api.get<AmazonRunSummary[]>('/v1/research/amazon/runs' + (before ? '?before=' + encodeURIComponent(before) : ''))
-      setServerHistory((previous) => before ? [...previous, ...items] : items)
+      const params = cursor
+        ? '?before=' + encodeURIComponent(cursor.created_at) + '&before_id=' + encodeURIComponent(cursor.id)
+        : ''
+      const items = await api.get<AmazonRunSummary[]>('/v1/research/amazon/runs' + params)
+      setServerHistory((previous) => cursor ? [...previous, ...items] : items)
+      setHistoryCursor(items.length ? { created_at: items.at(-1)!.created_at, id: items.at(-1)!.id } : null)
       setHasOlder(items.length === 30)
     } catch {
       setHistoryError('服务器调研历史暂时无法读取。')
@@ -577,7 +582,7 @@ export default function ResearchPage() {
                   ))}
                 </ul>
               )}
-              {hasOlder && <Button variant="outline" size="sm" disabled={historyBusy} onClick={() => void loadServerHistory(serverHistory.at(-1)?.created_at)}>加载更早记录</Button>}
+              {hasOlder && historyCursor && <Button variant="outline" size="sm" disabled={historyBusy} onClick={() => void loadServerHistory(historyCursor)}>加载更早记录</Button>}
               {history.length ? (
                 <>
                 <p className="text-sm font-medium">本浏览器旧快照</p>

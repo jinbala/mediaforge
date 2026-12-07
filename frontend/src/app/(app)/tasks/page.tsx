@@ -1,13 +1,13 @@
 'use client'
 
-import { useEffect, useMemo, useState, Suspense } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, Suspense } from 'react'
 import Link from 'next/link'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { Loader2, RefreshCw, RotateCcw, Trash2 } from 'lucide-react'
 
 import { api, ApiError } from '@/lib/api'
 import { useAuth } from '@/store/auth'
-import { resolveTaskAssets } from '@/lib/task-assets'
+import { resolveTaskDetailAssets } from '@/lib/task-assets'
 import { Loading } from '@/components/Loading'
 import { JobTable } from '@/components/JobTable'
 import { AssetGallery } from '@/components/AssetGallery'
@@ -107,6 +107,7 @@ function TaskDetail({ jobId, skuFocus, onBack }: { jobId: string; skuFocus: stri
   const [job, setJob] = useState<JobDetail | null>(null)
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const detailRequest = useRef<AbortController | null>(null)
   const [sseConnected, setSseConnected] = useState(false)
   const [repairNotice, setRepairNotice] = useState('')
   const [awaitingRepair, setAwaitingRepair] = useState(false)
@@ -133,72 +134,83 @@ function TaskDetail({ jobId, skuFocus, onBack }: { jobId: string; skuFocus: stri
     }
   }
 
-  const fetchJob = async (id: string, quiet = false) => {
+  const fetchJob = useCallback(async (mode: 'manual' | 'mutation' | 'background' = 'manual') => {
+    if (mode === 'background' && detailRequest.current) return
+    detailRequest.current?.abort()
+    const controller = new AbortController()
+    detailRequest.current = controller
+    const quiet = mode !== 'manual'
     if (!quiet) setError(null)
     try {
-      const data = await api.get<JobDetail>(`/v1/tasks/${id}`)
+      const data = await api.get<JobDetail>(`/v1/tasks/${jobId}`, { cache: 'no-store', signal: controller.signal })
+      if (controller.signal.aborted) return
       setError(null)
       setJob(data)
       setAwaitingRepair(false)
     } catch (err) {
+      if (controller.signal.aborted) return
       if (err instanceof ApiError && err.status === 401) return
       if (!quiet) setError(err instanceof Error ? err.message : '加载任务失败')
     } finally {
-      setIsLoading(false)
+      if (detailRequest.current === controller) {
+        detailRequest.current = null
+        setIsLoading(false)
+      }
     }
-  }
-
-  useEffect(() => {
-    setIsLoading(true)
-    fetchJob(jobId)
   }, [jobId])
 
+  useEffect(() => {
+    void fetchJob()
+    return () => {
+      detailRequest.current?.abort()
+      detailRequest.current = null
+    }
+  }, [fetchJob])
+
+  const jobActive = job?.status === 'running' || job?.status === 'pending'
   const legacyRetryRunning = job?.legacy_retry?.status === 'running' || job?.legacy_retry?.status === 'pending'
   const repairRunning = job?.job_items?.some((item) => item.status.startsWith('repair_')) ?? false
-  const shouldPoll = awaitingRepair || legacyRetryRunning || repairRunning || job?.status === 'running' || job?.status === 'pending'
+  const shouldPoll = awaitingRepair || legacyRetryRunning || repairRunning || jobActive
 
   useEffect(() => {
     if (!shouldPoll) return
-    const timer = window.setInterval(() => void fetchJob(jobId, true), 5000)
+    const timer = window.setInterval(() => void fetchJob('background'), 5000)
     return () => window.clearInterval(timer)
-  }, [jobId, shouldPoll])
+  }, [fetchJob, shouldPoll])
 
   useEffect(() => {
-    if (!job?.status || TERMINAL_STATUSES.includes(job.status)) return
+    if (!jobActive) return
 
-    setSseConnected(true)
+    let active = true
+    const onStreamEnd = () => {
+      if (!active) return
+      setSseConnected(false)
+      void fetchJob('background')
+    }
     const cleanup = api.streamSse(
       `/v1/tasks/${jobId}/stream`,
       (data) => {
+        if (!active) return
         try {
           const parsed = JSON.parse(data)
-          setJob((current) => {
-            if (!current) return current
-            return {
-              ...current,
-              status: parsed.status ?? current.status,
-              done_skus: parsed.done_skus ?? current.done_skus,
-              total_skus: parsed.total_skus ?? current.total_skus,
-            }
-          })
-          if (parsed.event === 'done') {
-            void fetchJob(jobId, true)
+          if (parsed?.event === 'progress' || parsed?.event === 'done') {
+            setSseConnected(true)
+            void fetchJob('background')
           }
         } catch {
           // Ignore malformed SSE payloads
         }
       },
-      () => setSseConnected(false),
-      () => {
-        setSseConnected(false)
-      }
+      onStreamEnd,
+      onStreamEnd,
     )
 
     return () => {
+      active = false
       cleanup()
       setSseConnected(false)
     }
-  }, [jobId, job?.status])
+  }, [fetchJob, jobId, jobActive])
 
   if (isLoading) return <Loading />
 
@@ -231,20 +243,20 @@ function TaskDetail({ jobId, skuFocus, onBack }: { jobId: string; skuFocus: stri
       const result = await api.post<{ affected_skus: number }>(`/v1/tasks/${jobId}/control`, { action })
       setControlNotice(`${CONTROL_LABELS[action]}已生效，处理 ${result.affected_skus} 个 SKU。`)
       setConfirmCancel(false)
-      await fetchJob(jobId, true)
+      await fetchJob('mutation')
     } catch (error) {
       setControlNotice(error instanceof Error ? error.message : '操作失败')
     } finally {
       setControlBusy(false)
     }
   }
-  const { results, attempts } = resolveTaskAssets(job.assets)
+  const { results, attempts, activeFailures } = resolveTaskDetailAssets(job)
   const handleRepairUpdate = async (message?: string) => {
     if (message) {
       setAwaitingRepair(true)
       setRepairNotice(message)
     }
-    await fetchJob(jobId, true)
+    await fetchJob('mutation')
   }
 
   return (
@@ -262,7 +274,7 @@ function TaskDetail({ jobId, skuFocus, onBack }: { jobId: string; skuFocus: stri
               实时
             </span>
           )}
-          <Button variant="outline" size="sm" onClick={() => fetchJob(jobId)}>
+          <Button variant="outline" size="sm" onClick={() => void fetchJob()}>
             <RefreshCw className="mr-2 h-4 w-4" />
             刷新
           </Button>
@@ -322,6 +334,9 @@ function TaskDetail({ jobId, skuFocus, onBack }: { jobId: string; skuFocus: stri
           </div>
           <Progress value={progress} className="h-2" />
           <div className="flex flex-wrap gap-2 text-sm">{[...itemCounts].map(([label, count]) => <Badge key={label} variant="outline">{label} {count}</Badge>)}</div>
+          {activeFailures.length > 0 && <p role="status" className="text-sm text-muted-foreground">
+            尚未结束的 SKU 已有 {activeFailures.length} 次生成尝试失败，不计入最终失败。生成或重试结束后将更新结果。
+          </p>}
           {canControl && <div className="space-y-2 border-t pt-2 text-sm">
             <p className="text-muted-foreground">操作影响等待投递和排队中的 SKU。已经执行的 SKU 会继续并保存结果。</p>
             <div className="flex flex-wrap gap-2">
@@ -367,14 +382,22 @@ function TaskDetail({ jobId, skuFocus, onBack }: { jobId: string; skuFocus: stri
 
       <Card>
         <CardHeader>
-          <CardTitle>素材</CardTitle>
+          <CardTitle>素材结果</CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
-          <AssetGallery assets={results} />
+          {!results.length && activeFailures.length > 0
+            ? <p className="text-sm text-muted-foreground">暂无已确认的素材结果。</p>
+            : <AssetGallery assets={results} />}
+          {activeFailures.length > 0 && (
+            <section aria-label="进行中的 SKU · 失败尝试" className="space-y-2 rounded-md border p-3">
+              <h3 className="text-sm font-medium">进行中的 SKU · 失败尝试</h3>
+              <AssetGallery assets={activeFailures} showAttempts />
+            </section>
+          )}
           {attempts.length > 0 && (
             <details className="rounded-md border p-3">
               <summary className="cursor-pointer text-sm font-medium">历史生成尝试 ({attempts.length})</summary>
-              <div className="pt-3"><AssetGallery assets={attempts} /></div>
+              <div className="pt-3"><AssetGallery assets={attempts} showAttempts /></div>
             </details>
           )}
         </CardContent>

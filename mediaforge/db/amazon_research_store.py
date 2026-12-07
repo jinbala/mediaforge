@@ -159,10 +159,15 @@ async def submit_run(
 
 
 async def list_runs(
-    owner: tuple[UUID, UUID], before: datetime | None = None
+    owner: tuple[UUID, UUID], before: datetime | None = None, before_id: UUID | None = None
 ) -> list[AmazonResearchRunSummary]:
     query = select(Run).where(_owner(owner))
-    if before:
+    if before and before_id:
+        query = query.where(
+            or_(Run.created_at < before, and_(Run.created_at == before, Run.id > before_id))
+        )
+    elif before:
+        # 兼容旧时间游标；新游标同时携带 ID，避免同一时间戳的记录被跳过。
         query = query.where(Run.created_at < before)
     async with get_session() as session:
         rows = await session.scalars(query.order_by(Run.created_at.desc(), Run.id).limit(30))

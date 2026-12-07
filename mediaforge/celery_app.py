@@ -19,6 +19,7 @@ def create_celery() -> Celery:
             "mediaforge.orchestrator.tasks",
             "mediaforge.orchestrator.maintenance",
             "mediaforge.orchestrator.recolor_tasks",
+            "mediaforge.orchestrator.style_unify_tasks",
         ],
     )
 
@@ -38,6 +39,7 @@ def create_celery() -> Celery:
             "mediaforge.orchestrator.tasks.process_sku": {"queue": "normal"},
             "mediaforge.orchestrator.maintenance.*": {"queue": "low"},
             "mediaforge.orchestrator.recolor_tasks.dispatch_queued": {"queue": "low"},
+            "mediaforge.orchestrator.style_unify_tasks.dispatch_queued": {"queue": "low"},
         },
         # Worker
         worker_concurrency=settings.celery_concurrency,
@@ -53,6 +55,11 @@ def create_celery() -> Celery:
         enable_utc=True,
         # Beat schedule
         beat_schedule={
+            "dispatch-style-unify": {
+                "task": "mediaforge.orchestrator.style_unify_tasks.dispatch_queued",
+                "schedule": crontab(minute="*"),
+                "options": {"expires": 55},
+            },
             "dispatch-recolor": {
                 "task": "mediaforge.orchestrator.recolor_tasks.dispatch_queued",
                 "schedule": crontab(minute="*"),

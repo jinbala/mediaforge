@@ -13,6 +13,10 @@ from hashlib import sha256
 from mediaforge.config import Settings, get_settings
 
 
+class ObjectTooLargeError(ValueError):
+    pass
+
+
 class MinioStorage:
     def __init__(self, settings: Settings):
         if not settings.minio_endpoint_url:
@@ -96,9 +100,11 @@ class MinioStorage:
                 Bucket=self.bucket, Key=key, Body=data, ContentType=content_type
             )
 
-    async def get_internal(self, key: str) -> bytes | None:
+    async def get_internal(self, key: str, *, max_bytes: int | None = None) -> bytes | None:
         from botocore.exceptions import ClientError
 
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("max_bytes must be non-negative")
         async with self._client() as client:
             try:
                 response = await client.get_object(Bucket=self.bucket, Key=key)
@@ -106,8 +112,19 @@ class MinioStorage:
                 if exc.response.get("Error", {}).get("Code") in {"NoSuchKey", "404"}:
                     return None
                 raise
-            async with response["Body"] as stream:
-                return await stream.read()
+            stream = response["Body"]
+            async with stream:
+                if max_bytes is None:
+                    return await stream.read()
+                length = response.get("ContentLength")
+                if length is not None and length > max_bytes:
+                    raise ObjectTooLargeError("Stored object exceeds byte limit")
+                data = bytearray()
+                while chunk := await stream.read(min(64 * 1024, max_bytes + 1 - len(data))):
+                    if len(data) + len(chunk) > max_bytes:
+                        raise ObjectTooLargeError("Stored object exceeds byte limit")
+                    data.extend(chunk)
+                return bytes(data)
 
     async def save_asset(
         self,

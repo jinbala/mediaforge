@@ -32,7 +32,7 @@ const STATUS_VARIANT: Record<AssetStatus, 'outline' | 'destructive' | 'secondary
   pending: 'secondary',
 }
 
-export function AssetGallery({ assets }: { assets: Asset[] }) {
+export function AssetGallery({ assets, showAttempts = false }: { assets: Asset[]; showAttempts?: boolean }) {
   if (assets.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
@@ -50,22 +50,22 @@ export function AssetGallery({ assets }: { assets: Asset[] }) {
       <div className="flex items-center gap-3 text-sm">
         <span className="text-muted-foreground">共 {assets.length} 个</span>
         {successCount > 0 && (
-          <span className="text-green-600 dark:text-green-400">成功 {successCount}</span>
+          <span className="text-green-600 dark:text-green-400">{showAttempts ? '成功尝试' : '成功'} {successCount}</span>
         )}
         {failedCount > 0 && (
-          <span className="text-destructive">失败 {failedCount}</span>
+          <span className="text-destructive">{showAttempts ? '失败尝试' : '失败'} {failedCount}</span>
         )}
       </div>
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
         {assets.map((asset) => (
-          <AssetCard key={asset.asset_id} asset={asset} />
+          <AssetCard key={asset.asset_id} asset={asset} showAttempts={showAttempts} />
         ))}
       </div>
     </div>
   )
 }
 
-function AssetCard({ asset }: { asset: Asset }) {
+function AssetCard({ asset, showAttempts }: { asset: Asset; showAttempts: boolean }) {
   const isVideo = asset.output_type === 'video'
   const url = asset.file_path
   const hasFile = !!url
@@ -128,7 +128,7 @@ function AssetCard({ asset }: { asset: Asset }) {
             </Dialog>
           )
         ) : (
-          <FailedPlaceholder asset={asset} />
+          <FailedPlaceholder asset={asset} showAttempts={showAttempts} />
         )}
         {asset.status === 'failed' && hasFile && (
           <span className="absolute right-2 top-2 rounded bg-destructive px-2 py-1 text-[11px] font-medium text-destructive-foreground shadow-sm">
@@ -142,7 +142,7 @@ function AssetCard({ asset }: { asset: Asset }) {
             {asset.sku_id}
           </span>
           <Badge variant={STATUS_VARIANT[asset.status]} className="shrink-0 text-xs">
-            {STATUS_LABEL[asset.status]}
+            {showAttempts && asset.status === 'failed' ? '尝试失败' : STATUS_LABEL[asset.status]}
           </Badge>
         </div>
         <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
@@ -166,7 +166,7 @@ function AssetCard({ asset }: { asset: Asset }) {
             </DialogTrigger>
             <DialogContent className="max-w-2xl">
               <DialogHeader>
-                <DialogTitle>失败原因 — {asset.sku_id}</DialogTitle>
+                <DialogTitle>{showAttempts ? '尝试失败原因' : '失败原因'} — {asset.sku_id}</DialogTitle>
               </DialogHeader>
               <pre className="max-h-[60vh] overflow-auto whitespace-pre-wrap rounded-md bg-muted p-3 text-xs">
                 {asset.error_msg}
@@ -205,7 +205,7 @@ function AssetCard({ asset }: { asset: Asset }) {
   )
 }
 
-function FailedPlaceholder({ asset }: { asset: Asset }) {
+function FailedPlaceholder({ asset, showAttempts }: { asset: Asset; showAttempts: boolean }) {
   const error = asset.error_msg || ''
   const truncated = error.length > 80 ? error.slice(0, 80) + '...' : error
 
@@ -232,7 +232,7 @@ function FailedPlaceholder({ asset }: { asset: Asset }) {
           </DialogTrigger>
           <DialogContent className="max-w-2xl">
             <DialogHeader>
-              <DialogTitle>失败原因 — {asset.sku_id}</DialogTitle>
+              <DialogTitle>{showAttempts ? '尝试失败原因' : '失败原因'} — {asset.sku_id}</DialogTitle>
             </DialogHeader>
             <pre className="max-h-[60vh] overflow-auto whitespace-pre-wrap rounded-md bg-muted p-3 text-xs">
               {error}
@@ -240,7 +240,7 @@ function FailedPlaceholder({ asset }: { asset: Asset }) {
           </DialogContent>
         </Dialog>
       ) : (
-        <span className="text-xs text-muted-foreground">生成失败</span>
+        <span className="text-xs text-muted-foreground">{showAttempts ? '尝试失败' : '生成失败'}</span>
       )}
     </div>
   )

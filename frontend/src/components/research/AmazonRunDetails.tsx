@@ -21,7 +21,7 @@ const roleLabels: Record<string, string> = {
 }
 const retryable = (item: AmazonEvidence) => (
   ['pending', 'failed', 'incomplete'].includes(item.status)
-  && !['sample_limit', 'duplicate', 'store_mismatch', 'board_mismatch'].includes(item.code ?? '')
+  && !['sample_limit', 'duplicate', 'store_mismatch', 'board_mismatch', 'no_product_inputs'].includes(item.code ?? '')
 )
 
 export function AmazonRunDetails({ run, busy, pollError, onRetry }: {
@@ -53,6 +53,11 @@ export function AmazonRunDetails({ run, busy, pollError, onRetry }: {
         Amazon 美国站 · 任务 {run.id} · 第 {run.attempt} 次处理 · {amazonTime(run.updated_at)}
       </p>
       {(pollError || run.error) && <p role="alert" className="text-sm text-destructive">{pollError || run.error}</p>}
+      {snapshot.evidence.some((item) => item.code === 'no_product_inputs') && (
+        <p className="text-sm text-muted-foreground">
+          此项缺少商品输入，无法单独重试。请在上方调研表单核对商品来源（ASIN 或商品链接）及补充调研条件，再重新开始调研。
+        </p>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
         {snapshot.store_root && (

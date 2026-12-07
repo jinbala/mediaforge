@@ -11,8 +11,15 @@ from fastapi import FastAPI, Request
 from PIL import Image
 from sqlalchemy import select, update
 
-from mediaforge.db import tables
-from mediaforge.db.recolor_store import RecolorStore, assets, products, request_hash, versions
+from mediaforge.db import recolor_store, tables
+from mediaforge.db.recolor_store import (
+    RecolorStore,
+    assets,
+    operations,
+    products,
+    request_hash,
+    versions,
+)
 from mediaforge.gateway import dependencies
 from mediaforge.gateway.routers import gallery as gallery_api
 from mediaforge.gateway.routers import recolor as api
@@ -25,9 +32,9 @@ from mediaforge.workers.openrouter_client import OpenRouterClient
 ROOT = "/api/v1/recolor/jobs"
 
 
-def png(color):
+def png(color, size=(6, 8), *, compress_level=-1):
     data = BytesIO()
-    Image.new("RGB", (6, 8), color).save(data, "PNG")
+    Image.new("RGB", size, color).save(data, "PNG", compress_level=compress_level)
     return data.getvalue()
 
 
@@ -39,10 +46,14 @@ class Storage:
     def __init__(self):
         self.objects = {}
         self.reads = []
+        self.comparison_reads = []
 
-    async def get_internal(self, key):
-        self.reads.append(key)
-        return self.objects.get(key)
+    async def get_internal(self, key, *, max_bytes=None):
+        (self.reads if max_bytes is None else self.comparison_reads).append(key)
+        data = self.objects.get(key)
+        if data is not None and max_bytes is not None and len(data) > max_bytes:
+            raise ValueError("Object exceeds size limit")
+        return data
 
     async def put_internal(self, key, data, content_type):
         self.objects[key] = data
@@ -52,13 +63,21 @@ class Provider:
     def __init__(self):
         self.calls = []
         self.invalid = False
+        self.output = None
 
     def model_name(self, alias):
         return f"test/{alias}"
 
     async def generate_image(self, prompt, **kwargs):
         self.calls.append((prompt, kwargs))
-        return b"invalid" if self.invalid else png("blue")
+        if self.invalid:
+            return b"invalid"
+        if self.output is not None:
+            return self.output
+        width, height = map(int, kwargs["aspect_ratio"].split(":"))
+        with Image.open(BytesIO(kwargs["product_image_path"])) as source:
+            red, green, blue = source.convert("RGB").getpixel((0, 0))
+        return png((255 - red, 255 - green, blue), (width * 6, height * 6))
 
 
 @pytest_asyncio.fixture
@@ -138,7 +157,7 @@ async def setup(db_engine, monkeypatch):
     storage, provider, store = Storage(), Provider(), RecolorStore(db_engine)
     storage.objects = {
         f"uploads/{tenant}/back.png": png("gray"),
-        f"uploads/{tenant}/blue.png": png("blue"),
+        f"uploads/{tenant}/blue.png": png("navy"),
         f"uploads/{tenant}/red.png": png("red"),
         f"rag/products/{tenant}/blue.png": png("white"),
         f"generated/{tenant}/front.png": png("white"),
@@ -165,6 +184,7 @@ async def setup(db_engine, monkeypatch):
     app.dependency_overrides[gallery_api.get_gallery_engine] = lambda: db_engine
     app.dependency_overrides[dependencies.get_current_principal] = principal
     monkeypatch.setattr(api, "get_storage", lambda: storage)
+    monkeypatch.setattr(recolor_store, "get_storage", lambda: storage)
     monkeypatch.setattr(runner, "get_storage", lambda: storage)
     monkeypatch.setattr(runner, "image_client", provider_for)
     url = runner.workspace_file_url
@@ -255,6 +275,13 @@ async def review(
     return response.json()
 
 
+def assert_recolor_inputs(call, source_color, reference_color):
+    _, kwargs = call
+    assert kwargs["product_image_path"] == png(source_color)
+    assert kwargs["color_reference_path"] == png(reference_color)
+    assert "additional_product_images" not in kwargs
+
+
 @pytest.mark.asyncio
 async def test_cross_task_recolor_snapshots_and_batches_against_one_final_trial(cross_task_setup):
     client, store, storage, provider, payload, first_job, second_job = cross_task_setup
@@ -287,15 +314,25 @@ async def test_cross_task_recolor_snapshots_and_batches_against_one_final_trial(
     images = {row["id"]: row for row in rows if row["kind"] == "image"}
     assert set(images) == set(batch["version_ids"])
     assert {row["slot_id"] for row in images.values()} == {"side", "back", "detail"}
+    trial_row = next(row for row in rows if row["id"] == trial)
+    trial_key = trial_row["file_url"].removeprefix("/api/v1/files/")
+    del storage.objects[trial_key]
+    read_count = len(storage.reads)
     source_colors = {"side": "pink", "back": "gray", "detail": "purple"}
     for identifier, row in images.items():
         assert row["status"] == "queued" and row["trial_version_id"] == trial
         await runner.generate_version(store, UUID(identifier))
-        call = provider.calls[-1][1]
-        assert call["product_image_path"] == png(source_colors[row["slot_id"]])
-        assert call["additional_product_images"] == (("approved color trial", png("blue")),)
+        assert_recolor_inputs(provider.calls[-1], source_colors[row["slot_id"]], "navy")
     assert len(provider.calls) == 4
-    assert provider.calls[0][1]["product_image_path"] == png("white")
+    assert trial_key not in storage.reads[read_count:]
+    assert trial_key in storage.comparison_reads
+    assert_recolor_inputs(provider.calls[0], "white", "navy")
+    finished = {
+        row["id"]: row["status"]
+        for row in (await client.get(job)).json()["versions"]
+        if row["id"] in images
+    }
+    assert finished == dict.fromkeys(images, "ready")
 
 
 @pytest.mark.asyncio
@@ -365,7 +402,7 @@ async def test_legacy_create_hash_still_replays_with_default_confirmation(setup)
 
 @pytest.mark.asyncio
 async def test_superseded_final_trial_cannot_satisfy_batch_gate(setup):
-    client, store, _, _, payload = setup
+    client, store, _, provider, payload = setup
     created = await post(client, ROOT, "create", payload, 201)
     job = f"{ROOT}/{created['id']}"
     (first,) = (await post(client, f"{job}/colors/blue/trial", "trial"))["version_ids"]
@@ -384,6 +421,16 @@ async def test_superseded_final_trial_cannot_satisfy_batch_gate(setup):
     rows = (await client.get(job)).json()["versions"]
     image = next(row for row in rows if row["id"] == identifier)
     assert image["trial_version_id"] == second
+
+    (third,) = (await post(client, f"{job}/versions/{second}/redo", "supersede-before-worker", {}))[
+        "version_ids"
+    ]
+    await runner.generate_version(store, UUID(third))
+    await review(client, job, third, "new-current-approved")
+    await runner.generate_version(store, UUID(identifier))
+    rows = (await client.get(job)).json()["versions"]
+    assert next(row for row in rows if row["id"] == identifier)["status"] == "failed"
+    assert len(provider.calls) == 3
 
 
 @pytest.mark.asyncio
@@ -417,8 +464,7 @@ async def test_trial_gate_redo_export_and_gallery(setup):
     await runner.generate_version(store, UUID(trial))
     await runner.generate_version(store, UUID(trial))
     assert len(provider.calls) == 1
-    assert provider.calls[0][1]["product_image_path"] == png("white")
-    assert provider.calls[0][1]["color_reference_path"] == png("blue")
+    assert_recolor_inputs(provider.calls[0], "white", "navy")
     await review(client, job, trial, "operator-denied", expected=403, role="operator")
     await review(client, job, trial, "bad", decision="revise")
     await post(client, f"{job}/generate", "blocked", {"color_ids": ["blue"]}, 409)
@@ -443,9 +489,7 @@ async def test_trial_gate_redo_export_and_gallery(setup):
         "version_ids"
     ] == []
     await runner.generate_version(store, UUID(first))
-    assert provider.calls[-1][1]["additional_product_images"] == (
-        ("approved color trial", png("blue")),
-    )
+    assert_recolor_inputs(provider.calls[-1], "white", "navy")
     provider.invalid = True
     await runner.generate_version(store, UUID(second))
     provider.invalid = False
@@ -453,6 +497,9 @@ async def test_trial_gate_redo_export_and_gallery(setup):
     assert versions_by_id[second]["status"] == "failed"
     assert versions_by_id[first]["trial_version_id"] == trial2
     assert versions_by_id[first]["quality_check"] == "manual_review_required"
+    gallery_response = await client.get("/api/v1/gallery", params={"job_id": created["id"]})
+    assert gallery_response.status_code == 200, gallery_response.text
+    assert {row["id"] for row in gallery_response.json()["items"]} == {trial, trial2, first}
     await review(client, job, first, "approve-first", final=True)
     export = {"color_ids": ["blue"]}
     assert (await client.post(f"{job}/export", json=export)).status_code == 409
@@ -470,7 +517,7 @@ async def test_trial_gate_redo_export_and_gallery(setup):
                 "reason": "no_final",
             }
         ]
-        assert archive.read(manifest["files"][0]["file"]) == png("blue")
+        assert archive.read(manifest["files"][0]["file"]) == png("blue", (6, 6))
 
     gallery = {"color_id": "blue", "target_product_id": "blue-target", "slot_ids": ["front"]}
     await post(
@@ -484,6 +531,11 @@ async def test_trial_gate_redo_export_and_gallery(setup):
     assert await post(client, f"{job}/library-import", "import", gallery, 200) == added
     assert await post(client, f"{job}/library-import", "import-new", gallery, 200) == added
     async with store.engine.connect() as conn:
+        legacy_hash = await conn.scalar(
+            select(operations.c.request_hash).where(
+                operations.c.job_id == UUID(created["id"]), operations.c.key == "import"
+            )
+        )
         gallery_urls = (
             await conn.execute(
                 select(products.c.gallery_image_urls).where(
@@ -498,14 +550,18 @@ async def test_trial_gate_redo_export_and_gallery(setup):
                 )
             )
         ).scalar_one()
+    assert legacy_hash == request_hash({"action": "import", "subject": None, "payload": gallery})
     assert gallery_urls == ["original-gallery", *added["urls"]]
     assert [source["source"] for source in gallery_sources] == ["recolor"]
     assert gallery_sources[0]["version_id"] == added["version_ids"][0]
     (redo,) = (await post(client, f"{job}/versions/{first}/redo", "redo-first", {}))["version_ids"]
     await runner.generate_version(store, UUID(redo))
+    assert_recolor_inputs(provider.calls[-1], "white", "navy")
     result = (await client.get(job)).json()["versions"]
     assert next(row for row in result if row["id"] == first)["is_final"]
-    assert next(row for row in result if row["id"] == redo)["previous_version_id"] == first
+    redone = next(row for row in result if row["id"] == redo)
+    assert redone["previous_version_id"] == first
+    assert redone["trial_version_id"] == trial2
     await review(client, job, redo, "new-final", final=True)
     result = (await client.get(job)).json()["versions"]
     assert not next(row for row in result if row["id"] == first)["is_final"]
@@ -513,6 +569,333 @@ async def test_trial_gate_redo_export_and_gallery(setup):
     assert (
         await client.post(f"{job}/export", json={"color_ids": ["blue"], "slot_ids": ["front"]})
     ).status_code == 409
+
+
+@pytest_asyncio.fixture
+async def same_slot_versions(setup):
+    client, store, storage, provider, payload = setup
+    created = await post(client, ROOT, "create", payload, 201)
+    job = f"{ROOT}/{created['id']}"
+    (trial_v1,) = (await post(client, f"{job}/colors/blue/trial", "trial"))["version_ids"]
+    await runner.generate_version(store, UUID(trial_v1))
+    (trial_v2,) = (await post(client, f"{job}/versions/{trial_v1}/redo", "redo", {}))["version_ids"]
+    await runner.generate_version(store, UUID(trial_v2))
+    await review(client, job, trial_v2, "approve-trial")
+    selection = {"color_ids": ["blue"], "slot_ids": ["front"]}
+    (image_v1,) = (await post(client, f"{job}/generate", "batch", selection))["version_ids"]
+    provider.output = png("royalblue", (6, 6))
+    await runner.generate_version(store, UUID(image_v1))
+    provider.output = None
+    await review(client, job, image_v1, "approve-image")
+
+    response = await client.get(job)
+    assert response.status_code == 200, response.text
+    detail = response.json()
+    assert detail["delivery_version_ids"] == []
+    rows = {row["id"]: row for row in detail["versions"]}
+    assert (rows[trial_v2]["kind"], rows[trial_v2]["version"]) == ("trial", 2)
+    assert (rows[image_v1]["kind"], rows[image_v1]["version"]) == ("image", 1)
+    assert rows[image_v1]["trial_version_id"] == trial_v2
+    assert {(row["color_id"], row["slot_id"]) for row in rows.values()} == {("blue", "front")}
+    return client, store, storage, job, rows[trial_v2], rows[image_v1]
+
+
+async def assert_front_delivery(client, store, storage, job, picked, key):
+    response = await client.get(job)
+    assert response.status_code == 200, response.text
+    detail = response.json()
+    assert detail["delivery_version_ids"] == [picked["id"]]
+
+    response = await client.post(
+        f"{job}/export", json={"color_ids": ["blue"], "slot_ids": ["front"]}
+    )
+    assert response.status_code == 200, response.text
+    file_key = picked["file_url"].removeprefix("/api/v1/files/")
+    with ZipFile(BytesIO(response.content)) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        assert manifest["missing"] == []
+        (exported,) = manifest["files"]
+        assert exported["version_id"] == picked["id"]
+        assert archive.read(exported["file"]) == storage.objects[file_key]
+
+    imported = await post(
+        client,
+        f"{job}/library-import",
+        key,
+        {"color_id": "blue", "target_product_id": "blue-target", "slot_ids": ["front"]},
+        200,
+    )
+    assert imported["version_ids"] == [picked["id"]]
+    assert imported["urls"] == [picked["file_url"]]
+    async with store.engine.connect() as conn:
+        gallery_urls, gallery_sources = (
+            await conn.execute(
+                select(products.c.gallery_image_urls, products.c.gallery_image_sources).where(
+                    products.c.document_id == "blue-target"
+                )
+            )
+        ).one()
+    assert picked["file_url"] in gallery_urls
+    assert [
+        source["version_id"] for source in gallery_sources if source["url"] == picked["file_url"]
+    ] == [picked["id"]]
+    return detail
+
+
+@pytest.mark.asyncio
+async def test_final_delivery_switches_between_trial_v2_and_image_v1(same_slot_versions):
+    client, store, storage, job, trial, image = same_slot_versions
+    for step, picked in enumerate((trial, image, trial), start=1):
+        await review(client, job, picked["id"], f"final-{step}", final=True)
+        detail = await assert_front_delivery(client, store, storage, job, picked, f"import-{step}")
+        assert detail["approved_trials"]["blue"] == trial["id"]
+        assert [row["id"] for row in detail["versions"] if row["is_final"]] == [picked["id"]]
+
+
+@pytest.mark.asyncio
+async def test_delivery_rejects_replaced_finals_but_replays_completed_import(same_slot_versions):
+    client, store, storage, job, trial, image = same_slot_versions
+    await review(client, job, trial["id"], "final-trial", final=True)
+    expected = (await client.get(job)).json()["delivery_version_ids"]
+    export = {"color_ids": ["blue"], "slot_ids": ["front"], "expected_version_ids": expected}
+    delivery = {
+        "color_id": "blue",
+        "slot_ids": ["front"],
+        "target_product_id": "blue-target",
+        "expected_version_ids": expected,
+    }
+    route = f"{job}/library-import"
+    original = await post(client, route, "import-trial", delivery, 200)
+    assert original["version_ids"] == [trial["id"]]
+
+    await review(client, job, image["id"], "replace-final", final=True)
+    del storage.objects[trial["file_url"].removeprefix("/api/v1/files/")]
+    storage.reads.clear()
+    assert await post(client, route, "import-trial", delivery, 200) == original
+    changed = {**delivery, "expected_version_ids": [image["id"]]}
+    assert (await post(client, route, "import-trial", changed, 409))["detail"] == (
+        "此幂等键已用于不同请求"
+    )
+    stale = (await post(client, route, "stale-import", delivery, 409))["detail"]
+    assert stale["code"] == "recolor_selection_changed" and "刷新" in stale["msg"]
+    for version_ids in (expected, [], [*expected, image["id"]]):
+        response = await client.post(
+            f"{job}/export",
+            json={**export, "expected_version_ids": version_ids, "allow_partial": True},
+        )
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"] == stale
+    response = await client.post(
+        f"{job}/export", json={**export, "expected_version_ids": expected * 2}
+    )
+    assert response.status_code == 422, response.text
+    assert storage.reads == []
+    async with store.engine.connect() as conn:
+        urls = await conn.scalar(
+            select(products.c.gallery_image_urls).where(products.c.document_id == "blue-target")
+        )
+    assert urls == ["original-gallery", trial["file_url"]]
+
+
+@pytest.mark.asyncio
+async def test_missing_final_objects_require_partial_export_and_prevent_any_import_write(
+    same_slot_versions,
+):
+    client, store, storage, job, trial, image = same_slot_versions
+    await review(client, job, trial["id"], "final-front", final=True)
+    (back,) = (
+        await post(
+            client, f"{job}/generate", "fill-back", {"color_ids": ["blue"], "slot_ids": ["back"]}
+        )
+    )["version_ids"]
+    await runner.generate_version(store, UUID(back))
+    await review(client, job, back, "final-back", final=True)
+    detail = (await client.get(job)).json()
+    expected = detail["delivery_version_ids"]
+    assert expected == [trial["id"], back]
+    back_url = next(row["file_url"] for row in detail["versions"] if row["id"] == back)
+    back_key = back_url.removeprefix("/api/v1/files/")
+    front_key = trial["file_url"].removeprefix("/api/v1/files/")
+    back_data = storage.objects.pop(back_key)
+
+    export = {
+        "color_ids": ["blue"],
+        "slot_ids": ["front", "back"],
+        "expected_version_ids": expected,
+    }
+    response = await client.post(f"{job}/export", json=export)
+    assert response.status_code == 409, response.text
+    error = response.json()["detail"]
+    assert error["code"] == "recolor_partial_available" and "背面" in error["msg"]
+    assert [(row["slot_id"], row["version_id"], row["reason"]) for row in error["missing"]] == [
+        ("back", back, "file_missing"),
+    ]
+    partial_export = {**export, "allow_partial": True}
+    response = await client.post(f"{job}/export", json=partial_export)
+    assert response.status_code == 200, response.text
+    with ZipFile(BytesIO(response.content)) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        (file,) = manifest["files"]
+        assert file["version_id"] == trial["id"]
+        assert archive.read(file["file"]) == storage.objects[front_key]
+        assert manifest["missing"] == error["missing"]
+
+    delivery = {
+        "color_id": "blue",
+        "slot_ids": export["slot_ids"],
+        "target_product_id": "blue-target",
+        "expected_version_ids": expected,
+    }
+    route = f"{job}/library-import"
+    job_id = UUID(detail["id"])
+    audit = tables.AuditLogTable.__table__
+    product = select(products).where(products.c.document_id == "blue-target")
+    async with store.engine.connect() as conn:
+        before = (await conn.execute(product)).mappings().one()
+    one_missing = (await post(client, route, "import-full", delivery, 409))["detail"]
+    assert [row["slot_id"] for row in one_missing["missing"]] == ["back"]
+
+    front_data = storage.objects.pop(front_key)
+    response = await client.post(f"{job}/export", json=export)
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "recolor_files_missing"
+    error = (await post(client, route, "import-full", delivery, 409))["detail"]
+    assert error["code"] == "recolor_files_missing"
+    assert "正面" in error["msg"] and "背面" in error["msg"]
+    assert error["missing"] == [
+        {
+            "color_id": "blue",
+            "slot_id": slot,
+            "color": "蓝色",
+            "slot": name,
+            "version_id": version,
+            "reason": "file_missing",
+        }
+        for slot, name, version in (("front", "正面", trial["id"]), ("back", "背面", back))
+    ]
+    async with store.engine.connect() as conn:
+        assert (await conn.execute(product)).mappings().one() == before
+        assert await conn.scalar(
+            select(operations.c.key).where(
+                operations.c.job_id == job_id, operations.c.key == "import-full"
+            )
+        ) is None
+        assert await conn.scalar(
+            select(audit.c.action).where(
+                audit.c.tenant_id == before["tenant_id"], audit.c.action == "recolor_import"
+            )
+        ) is None
+
+    storage.objects.update({front_key: front_data, back_key: back_data})
+    imported = await post(client, route, "import-full", delivery, 200)
+    assert imported["version_ids"] == expected
+    assert imported["urls"] == [trial["file_url"], back_url]
+    assert await post(
+        client,
+        route,
+        "import-full",
+        {**delivery, "expected_version_ids": list(reversed(expected))},
+        200,
+    ) == imported
+
+    await review(client, job, image["id"], "replace-front", final=True)
+    response = await client.post(f"{job}/export", json=partial_export)
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "recolor_selection_changed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newest_kind", ["trial", "image"])
+async def test_legacy_duplicate_finals_prefer_latest_review(same_slot_versions, newest_kind):
+    client, store, storage, job, trial, image = same_slot_versions
+    newest, older = (trial, image) if newest_kind == "trial" else (image, trial)
+    now = tables.now_utc()
+    newer_review = now + timedelta(seconds=1)
+    later_update = now + timedelta(seconds=2)
+    async with store.engine.begin() as conn:
+        for row, reviewed_at, updated_at in (
+            (older, now, later_update),
+            (newest, newer_review, newer_review),
+        ):
+            await conn.execute(
+                update(versions)
+                .where(versions.c.id == UUID(row["id"]))
+                .values(
+                    is_final=True,
+                    review={**row["review"], "final": True, "reviewed_at": reviewed_at.isoformat()},
+                    updated_at=updated_at,
+                )
+            )
+
+    await assert_front_delivery(client, store, storage, job, newest, "import-legacy")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collision_kind", ["trial", "image"])
+async def test_same_color_duplicate_pixels_fail_across_slots_but_not_on_redo(setup, collision_kind):
+    client, store, storage, provider, payload = setup
+    created = await post(client, ROOT, "create", payload, 201)
+    job = f"{ROOT}/{created['id']}"
+    (trial,) = (await post(client, f"{job}/colors/blue/trial", "trial"))["version_ids"]
+    await runner.generate_version(store, UUID(trial))
+    await review(client, job, trial, "approve-trial")
+    front, back = (await post(client, f"{job}/generate", "batch", {"color_ids": ["blue"]}))[
+        "version_ids"
+    ]
+    provider.output = png("royalblue", (6, 6))
+    await runner.generate_version(store, UUID(front))
+    rows = {row["id"]: row for row in (await client.get(job)).json()["versions"]}
+    assert rows[front]["slot_id"] == "front" and rows[front]["status"] == "ready"
+    front_key = rows[front]["file_url"].removeprefix("/api/v1/files/")
+    assert storage.objects[front_key] == png("royalblue", (6, 6))
+
+    collision_id, color = (trial, "blue") if collision_kind == "trial" else (front, "royalblue")
+    collision_key = rows[collision_id]["file_url"].removeprefix("/api/v1/files/")
+    provider.output = png(color, (6, 6), compress_level=0)
+    assert storage.objects[collision_key] == png(color, (6, 6))
+    assert provider.output != storage.objects[collision_key]
+    output_keys = set(storage.objects)
+    await runner.generate_version(store, UUID(back))
+    rows = {row["id"]: row for row in (await client.get(job)).json()["versions"]}
+    assert rows[back]["slot_id"] == "back" and rows[back]["status"] == "failed"
+    assert rows[back]["file_url"] is None and rows[back]["error"]
+    assert set(storage.objects) == output_keys
+    assert_recolor_inputs(provider.calls[-1], "gray", "navy")
+
+    (redo,) = (await post(client, f"{job}/versions/{front}/redo", "redo-front", {}))["version_ids"]
+    provider.output = png("royalblue", (6, 6), compress_level=0)
+    await runner.generate_version(store, UUID(redo))
+    rows = {row["id"]: row for row in (await client.get(job)).json()["versions"]}
+    assert rows[redo]["previous_version_id"] == front and rows[redo]["status"] == "ready"
+    redo_key = rows[redo]["file_url"].removeprefix("/api/v1/files/")
+    assert storage.objects[redo_key] == storage.objects[front_key]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("size", "expected_status"),
+    [
+        pytest.param((1024, 1360), "ready", id="openai-3x4"),
+        pytest.param((756, 1000), "ready", id="inside-relative-1-percent"),
+        pytest.param((759, 1000), "failed", id="outside-relative-1-percent"),
+    ],
+)
+async def test_generated_output_requires_requested_aspect_ratio(setup, size, expected_status):
+    client, store, _, provider, payload = setup
+    front, back = payload["slots"]
+    payload = {**payload, "slots": [{**front, "aspect_ratio": "3:4"}, back]}
+    created = await post(client, ROOT, "create", payload, 201)
+    job = f"{ROOT}/{created['id']}"
+    (trial,) = (await post(client, f"{job}/colors/blue/trial", "trial"))["version_ids"]
+    provider.output = png("blue", size)
+    await runner.generate_version(store, UUID(trial))
+    (row,) = (await client.get(job)).json()["versions"]
+    assert [kwargs["aspect_ratio"] for _, kwargs in provider.calls] == ["3:4"]
+    assert row["id"] == trial and row["status"] == expected_status
+    if expected_status == "ready":
+        assert row["file_url"] and row["error"] is None
+    else:
+        assert row["file_url"] is None and row["error"]
 
 
 @pytest.mark.asyncio
@@ -633,18 +1016,26 @@ async def test_only_successful_same_sku_generated_assets_can_be_base_images(setu
 @pytest.mark.asyncio
 async def test_provider_reference_roles_are_recolor_specific():
     client = OpenRouterClient(api_key="test-only")
-    standard = await client._image_payload("standard", "pro", product_image_path=png("white"))
+    standard = await client._image_payload(
+        "standard",
+        "pro",
+        product_image_path=png("white"),
+        additional_product_images=(("detail", png("gray")),),
+    )
     recolor = await client._image_payload(
         "recolor",
         "pro",
         product_image_path=png("white"),
-        color_reference_path=png("blue"),
-        additional_product_images=(("approved color trial", png("blue")),),
+        color_reference_path=png("navy"),
     )
     assert "construction, color, material" in standard["prompt"]
+    assert "Reference Image 2 is a supplemental detail photograph" in standard["prompt"]
+    assert len(standard["input_references"]) == 2
     assert "construction, color, material" not in recolor["prompt"]
-    assert "Reference Image 3 is the TARGET COLOR SAMPLE" in recolor["prompt"]
-    assert len(recolor["input_references"]) == 3
+    assert "Reference Image 1 is the authoritative SOURCE PRODUCT IMAGE" in recolor["prompt"]
+    assert "Reference Image 2 is the TARGET COLOR SAMPLE" in recolor["prompt"]
+    assert "Use only its color" in recolor["prompt"]
+    assert len(recolor["input_references"]) == 2
 
 
 @pytest.mark.asyncio
@@ -668,6 +1059,14 @@ async def test_target_color_photos_are_preserved_and_skip_generation(setup):
     preserved_key = preserved["file_url"].removeprefix("/api/v1/files/")
     assert preserved_key.startswith(f"assets/{tenant_id}/{created['id']}/inputs/")
     assert storage.objects[preserved_key] == png("gray")
+    assert detail["delivery_version_ids"] == [preserved["id"]]
+
+    photo = preserved["id"]
+    await post(client, f"{job}/versions/{photo}/redo", "photo-redo", {}, 409)
+    await review(client, job, photo, "photo-revise", decision="revise", expected=409)
+    await review(client, job, photo, "photo-final", final=True, expected=409)
+    assert (await client.get(job)).json()["versions"] == [preserved]
+    assert not provider.calls
 
     (trial,) = (await post(client, f"{job}/colors/blue/trial", "photo-trial"))["version_ids"]
     await runner.generate_version(store, UUID(trial))
@@ -681,6 +1080,36 @@ async def test_target_color_photos_are_preserved_and_skip_generation(setup):
     await review(client, job, image["id"], "photo-image-final", final=True)
     response = await client.post(f"{job}/export", json={"color_ids": ["blue"]})
     assert response.status_code == 200
+    with ZipFile(BytesIO(response.content)) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        by_slot = {entry["slot_id"]: entry for entry in manifest["files"]}
+        assert by_slot["front"]["version_id"] == image["id"]
+        assert by_slot["back"]["version_id"] == photo
+        assert archive.read(by_slot["back"]["file"]) == png("gray")
+    assert len(provider.calls) == 2
+
+    legacy_photo = uuid4()
+    async with store.engine.begin() as conn:
+        await conn.execute(
+            versions.insert().values(
+                id=legacy_photo,
+                job_id=UUID(created["id"]),
+                kind="photo",
+                color_id="blue",
+                slot_id="back",
+                version=2,
+                requested_by=UUID(created["created_by"]),
+                previous_version_id=UUID(photo),
+                status="queued",
+            )
+        )
+    await runner.generate_version(store, legacy_photo)
+    detail = (await client.get(job)).json()
+    rows = {row["id"]: row for row in detail["versions"]}
+    assert rows[str(legacy_photo)]["status"] == "failed"
+    assert rows[str(legacy_photo)]["file_url"] is None
+    assert rows[photo] == preserved
+    assert set(detail["delivery_version_ids"]) == {image["id"], photo}
     assert len(provider.calls) == 2
 
 
@@ -724,6 +1153,80 @@ async def test_gallery_lists_only_workspace_generated_image_assets_and_sku_sibli
     assert item["kind"] == "recolor"
     assert item["color_name"] == "蓝色"
     assert item["output_type"] == "复色试色 · 正面"
+
+
+@pytest.mark.asyncio
+async def test_gallery_job_filter_shows_both_ready_colors_before_final_review(setup):
+    client, store, storage, provider, payload = setup
+    job_id = (await post(client, ROOT, "target-job", payload, 201))["id"]
+    other_job_id = (await post(client, ROOT, "same-sku-job", payload, 201))["id"]
+    job, other_job = (f"{ROOT}/{identifier}" for identifier in (job_id, other_job_id))
+    (other_trial,) = (await post(client, f"{other_job}/colors/blue/trial", "other-trial"))[
+        "version_ids"
+    ]
+    await runner.generate_version(store, UUID(other_trial))
+
+    async def gallery_page(*, headers=None, **params):
+        response = await client.get(
+            "/api/v1/gallery", params={"job_id": job_id, **params}, headers=headers
+        )
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "private, no-store"
+        return response.json()
+
+    trials = set()
+    for color in ("blue", "red"):
+        (trial,) = (await post(client, f"{job}/colors/{color}/trial", f"{color}-trial"))[
+            "version_ids"
+        ]
+        await runner.generate_version(store, UUID(trial))
+        await review(client, job, trial, f"{color}-approved")
+        trials.add(trial)
+
+    batch = await post(client, f"{job}/generate", "both-colors", {"slot_ids": ["back"]})
+    detail = (await client.get(job)).json()
+    images = {row["color_id"]: row["id"] for row in detail["versions"] if row["kind"] == "image"}
+    assert set(images) == {"blue", "red"}
+    assert set(images.values()) == set(batch["version_ids"])
+    async with store.engine.begin() as conn:
+        await conn.execute(
+            update(versions)
+            .where(versions.c.id == UUID(images["blue"]))
+            .values(file_key="stale-output.png")
+        )
+    assert {row["id"] for row in (await gallery_page())["items"]} == trials
+
+    output = {"blue": png("royalblue", (6, 6)), "red": png("crimson", (6, 6))}
+    for color, identifier in images.items():
+        provider.output = output[color]
+        await runner.generate_version(store, UUID(identifier))
+
+    page = await gallery_page(q=" sku-1 ")
+    assert page["has_more"] is False
+    by_id = {row["id"]: row for row in page["items"]}
+    assert set(by_id) == trials | set(images.values())
+    assert all(row["job_id"] == job_id and row["kind"] == "recolor" for row in by_id.values())
+    for color, label in (("blue", "蓝色"), ("red", "红色")):
+        row = by_id[images[color]]
+        assert row["color_name"] == label
+        assert row["output_type"] == "复色生成 · 背面"
+        assert row["is_final"] is False
+        assert storage.objects[row["file_url"].removeprefix("/api/v1/files/")] == output[color]
+
+    other_page = await gallery_page(job_id=other_job_id, limit=1)
+    assert [row["id"] for row in other_page["items"]] == [other_trial]
+    assert other_page["has_more"] is False
+    assert [row["id"] for row in (await gallery_page(q="image:red"))["items"]] == [images["red"]]
+    assert await gallery_page(q="not-a-sku") == {"items": [], "has_more": False}
+    assert await gallery_page(headers={"workspace": "other"}) == {"items": [], "has_more": False}
+    invalid = await client.get("/api/v1/gallery", params={"job_id": job_id[:8]})
+    assert invalid.status_code == 422
+
+    async with store.engine.begin() as conn:
+        await conn.execute(
+            update(versions).where(versions.c.id == UUID(images["blue"])).values(file_key=None)
+        )
+    assert {row["id"] for row in (await gallery_page())["items"]} == trials | {images["red"]}
 
 
 def test_job_view_restores_source_url_for_existing_source_asset_snapshot():

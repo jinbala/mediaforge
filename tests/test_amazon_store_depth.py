@@ -21,7 +21,9 @@ from mediaforge.gateway.middleware.rate_limit import limiter
 from mediaforge.gateway.routers import amazon_research as router
 from mediaforge.models.amazon_research import AmazonStoreVariant
 from mediaforge.models.amazon_research_run import (
+    AmazonEvidence,
     AmazonListingDate,
+    AmazonResearchRunRequest,
     AmazonResearchSnapshot,
     AmazonStoreSample,
 )
@@ -137,6 +139,66 @@ async def _run_submitted(client, id: str, attempt: int = 1) -> dict:
     response = await client.get(f"{API}/{id}")
     assert response.status_code == 200, response.text
     return response.json()
+
+
+async def test_history_cursor_pages_equal_timestamps_without_skipping_runs(api):
+    client, owner, _, _, maker = api
+    created_at = datetime(2026, 12, 1, tzinfo=UTC)
+    ids = []
+    for index in range(31):
+        run, created = await run_store.submit_run(owner, AmazonResearchRunRequest(
+            mode="store", source=INITIAL, submission_id=uuid4(),
+            supplemental_notes=f"fixture {index}",
+        ))
+        assert created
+        ids.append(run.id)
+
+    async with maker.begin() as session:
+        await session.execute(
+            update(AmazonResearchRunTable)
+            .where(AmazonResearchRunTable.id.in_(ids))
+            .values(created_at=created_at)
+        )
+
+    first = await client.get(API)
+    assert first.status_code == 200, first.text
+    first_page = first.json()
+    assert len(set(ids)) == 31
+    ordered_ids = [str(run_id) for run_id in sorted(ids)]
+    assert [item["id"] for item in first_page] == ordered_ids[:30]
+
+    # Timestamp-only compatibility stays strict; composite cursor continues within ties.
+    legacy = await client.get(API, params={"before": created_at.isoformat()})
+    assert legacy.json() == []
+    cursor = first_page[-1]
+    next_page = await client.get(API, params={
+        "before": cursor["created_at"], "before_id": cursor["id"],
+    })
+    assert next_page.status_code == 200, next_page.text
+    assert [item["id"] for item in next_page.json()] == ordered_ids[30:]
+
+
+async def test_no_product_inputs_is_not_retryable(api):
+    client, _, _, _, _ = api
+    submitted = await client.post(API, json={
+        "mode": "product", "source": "B000000001", "submission_id": str(uuid4()),
+    })
+    assert submitted.status_code == 202, submitted.text
+    run_id = UUID(submitted.json()["id"])
+    run, token, busy = await run_store.claim_run(run_id, 1)
+    assert run is not None and token is not None and not busy
+    run.snapshot.evidence.append(AmazonEvidence(
+        key="product-analysis", kind="analysis", url=AMAZON + "/dp/B000000001",
+        title="Product analysis", status="failed", method="fixture", attempts=1,
+        code="no_product_inputs",
+    ))
+    await run_store.checkpoint(run, token, "report", status="partial_fail")
+
+    response = await client.post(f"{API}/{run_id}/retry?target=failed&item_key=product-analysis", json={})
+    assert response.status_code == 409
+    assert "没有可重试" in response.json()["detail"]
+    saved = await client.get(f"{API}/{run_id}")
+    assert saved.json()["attempt"] == 1
 
 
 @respx.mock

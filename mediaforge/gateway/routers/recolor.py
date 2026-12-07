@@ -13,7 +13,9 @@ from mediaforge.db.recolor_store import (
     RecolorError,
     RecolorStore,
     approved_trial,
+    delivery_missing_files,
     delivery_selection,
+    delivery_slot,
 )
 from mediaforge.gateway.dependencies import check_role, get_current_principal
 from mediaforge.models.recolor import (
@@ -119,9 +121,11 @@ async def detail(job_id: UUID, principal: Principal, store: Store):
     for color in job["snapshot"]["colors"]:
         trial = approved_trial(job["snapshot"], rows, color["id"])
         gates[color["id"]] = trial["id"] if trial else None
+    delivery, _ = delivery_selection(job["snapshot"], rows, RecolorSelection())
     return {
         **_job_view(job),
         "approved_trials": gates,
+        "delivery_version_ids": [row["id"] for row in delivery],
         "versions": [_version_view(row) for row in rows],
     }
 
@@ -187,7 +191,9 @@ async def import_gallery(
     job_id: UUID, payload: RecolorLibraryImport, principal: Principal, store: Store, key: Key
 ):
     check_role(principal[0], "admin", "operator", "reviewer")
-    return await _mutate(store, principal, job_id, key, "import", payload.model_dump(mode="json"))
+    return await _mutate(
+        store, principal, job_id, key, "import", payload.model_dump(mode="json", exclude_none=True)
+    )
 
 
 @router.post("/jobs/{job_id}/export")
@@ -196,7 +202,9 @@ async def export(job_id: UUID, payload: RecolorExport, principal: Principal, sto
     check_role(user, "admin", "operator", "reviewer")
     try:
         job, rows = await store.detail(tenant.tenant_id, job_id)
-        final, missing = delivery_selection(job["snapshot"], rows, payload)
+        final, missing = delivery_selection(
+            job["snapshot"], rows, payload, expected_version_ids=payload.expected_version_ids
+        )
     except RecolorError as exc:
         raise _http_error(exc) from exc
     if not final or (missing and not payload.allow_partial):
@@ -208,17 +216,9 @@ async def export(job_id: UUID, payload: RecolorExport, principal: Principal, sto
         total = 0
         with ZipFile(archive, "w", compression=ZIP_STORED) as output:
             for row in final:
-                color = next(
-                    item for item in job["snapshot"]["colors"] if item["id"] == row["color_id"]
-                )
-                image_slot = next(
-                    item for item in job["snapshot"]["slots"] if item["id"] == row["slot_id"]
-                )
                 slot = {
-                    "color_id": row["color_id"],
-                    "color": color["name"],
-                    "slot_id": row["slot_id"],
-                    "slot": image_slot["name"],
+                    **delivery_slot(job["snapshot"], row["color_id"], row["slot_id"]),
+                    "version_id": str(row["id"]),
                     "version": row["version"],
                     "source": "实拍" if row["kind"] == "photo" else "复色生成",
                     "trial_version_id": str(
@@ -236,9 +236,15 @@ async def export(job_id: UUID, payload: RecolorExport, principal: Principal, sto
                     raise HTTPException(413, detail="导出超过 256 MB，请按颜色或图位拆分")
                 name = f"{row['color_id']}/{row['slot_id']}-v{row['version']}-{row['id'].hex}.png"
                 output.writestr(name, data)
-                manifest["files"].append({**slot, "version_id": str(row["id"]), "file": name})
+                manifest["files"].append({**slot, "file": name})
             if not manifest["files"] or (missing and not payload.allow_partial):
-                raise HTTPException(409, detail={"msg": "定稿文件不可用", "missing": missing})
+                code = "recolor_partial_available" if manifest["files"] else "recolor_files_missing"
+                raise HTTPException(
+                    409,
+                    detail=delivery_missing_files(
+                        missing, message="定稿文件不可用", code=code
+                    ),
+                )
             output.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False))
         archive.seek(0)
     except BaseException:

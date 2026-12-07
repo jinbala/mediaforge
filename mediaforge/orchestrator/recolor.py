@@ -1,4 +1,6 @@
 import asyncio
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from hashlib import sha256
 from io import BytesIO
 from pathlib import PurePosixPath
@@ -49,21 +51,75 @@ def asset_object_key(storage: MinioStorage, file_path: str) -> str:
     return key
 
 
-def inspect_image(data: bytes, *, normalize: bool = False) -> tuple[bytes, str]:
+@contextmanager
+def _open_image(data: bytes, *, normalize: bool = False) -> Iterator[Image.Image]:
     if not data or len(data) > MAX_IMAGE_BYTES:
         raise ValueError("Invalid image size")
     with Image.open(BytesIO(data), formats=list(FORMATS)) as image:
         if image.width * image.height > MAX_IMAGE_PIXELS or getattr(image, "n_frames", 1) != 1:
             raise ValueError("Invalid image geometry")
-        ext = FORMATS[image.format]
-        if not normalize:
-            image.verify()
-            return data, ext
-        output = BytesIO()
-        ImageOps.exif_transpose(image).convert("RGB").save(output, format="PNG")
+        if normalize:
+            with ImageOps.exif_transpose(image).convert("RGB") as rgb:
+                yield rgb
+        else:
+            yield image
+
+
+def _encode_png(image: Image.Image) -> bytes:
+    with BytesIO() as output:
+        image.save(output, format="PNG")
         if output.tell() > MAX_IMAGE_BYTES:
             raise ValueError("Normalized image exceeds byte limit")
-        return output.getvalue(), "png"
+        return output.getvalue()
+
+
+def inspect_image(data: bytes, *, normalize: bool = False) -> tuple[bytes, str]:
+    with _open_image(data, normalize=normalize) as image:
+        if normalize:
+            return _encode_png(image), "png"
+        ext = FORMATS[image.format]
+        image.verify()
+        return data, ext
+
+
+def _pixel_fingerprint(image: Image.Image) -> tuple[int, int, bytes]:
+    width, height = image.size
+    digest = sha256()
+    rows_per_chunk = max(1, (1024 * 1024) // (width * 3))
+    for top in range(0, height, rows_per_chunk):
+        with image.crop((0, top, width, min(top + rows_per_chunk, height))) as strip:
+            digest.update(strip.tobytes())
+    return width, height, digest.digest()
+
+
+def _prepare_generated_image(
+    data: bytes, aspect_ratio: str
+) -> tuple[bytes, tuple[int, int, bytes]]:
+    expected_width, expected_height = map(int, aspect_ratio.split(":"))
+    try:
+        with _open_image(data, normalize=True) as image:
+            width, height = image.size
+            actual_scaled = width * expected_height
+            target_scaled = height * expected_width
+            if 100 * abs(actual_scaled - target_scaled) > target_scaled:
+                raise RecolorError(
+                    422,
+                    f"生成图尺寸 {width}×{height} 不符合图位比例 {aspect_ratio}，"
+                    "请检查图片模型是否支持该比例，再手动重做",
+                )
+            return _encode_png(image), _pixel_fingerprint(image)
+    except (ValueError, OSError, Image.DecompressionBombError) as exc:
+        raise RecolorError(
+            422, "生成结果不是有效静态图片或超过大小限制，请检查图片服务后重做"
+        ) from exc
+
+
+def _history_fingerprint(data: bytes) -> tuple[int, int, bytes]:
+    try:
+        with _open_image(data, normalize=True) as image:
+            return _pixel_fingerprint(image)
+    except (ValueError, OSError, Image.DecompressionBombError) as exc:
+        raise RecolorError(409, "无法校验此颜色的历史生成图，请检查文件存储后重做") from exc
 
 
 def input_object_key(storage, url, tenant_id, catalog_urls):
@@ -207,11 +263,11 @@ async def image_client(tenant_id, model):
 
 def build_prompt(snapshot, color, slot, row):
     return (
-        "Edit the authoritative source photograph. Change only the color of the product material "
-        "to match the target color sample. Preserve the same product silhouette, cut, material, "
-        "pattern, seams, logos, text, trims, and construction; keep the shot’s viewpoint, pose, "
-        "background and lighting. Do not copy any content from the color sample. "
-        "When an approved trial photograph is provided, use it only as additional color guidance. "
+        "Edit Image 1, the source photograph for this shot and the only composition reference. "
+        "Change only the color of the product material to match Image 2, the target color sample. "
+        "Preserve Image 1's framing, viewpoint, pose, subject count, background, and lighting, "
+        "as well as the product's silhouette, cut, material, pattern, seams, logos, text, trims, "
+        "and construction. Use Image 2 only to sample the target color; do not copy its content. "
         f"\nTarget color: {color['name']}. Color reference type: {color['reference_type']}. "
         f"Selected swatch region: {color['reference_region']}. Color note: {color['note']}."
         f"\nShot: {slot['name']}. Shot note: {slot['note']}."
@@ -233,6 +289,8 @@ async def generate_version(store: RecolorStore, version_id: UUID) -> None:
         return
     model_used = None
     try:
+        if row["kind"] == "photo":
+            raise RecolorError(409, "实拍图位不能生成，请上传或替换该图位的实拍图")
         async with asyncio.timeout(RECOLOR_TIMEOUT):
             storage = get_storage()
             snapshot = job["snapshot"]
@@ -245,9 +303,8 @@ async def generate_version(store: RecolorStore, version_id: UUID) -> None:
             color_ref = await storage.get_internal(
                 color["reference_url"].removeprefix("/api/v1/files/")
             )
-            approved = await storage.get_internal(trial["file_key"]) if trial else None
-            if not source or not color_ref or (trial and not approved):
-                raise RecolorError(409, "输入快照或已批准的试色图片丢失")
+            if not source or not color_ref:
+                raise RecolorError(409, "底图或目标色参考快照丢失")
             model = snapshot["image_model"]
             client = await image_client(job["tenant_id"], model)
             model_used = client.model_name(model)
@@ -258,11 +315,31 @@ async def generate_version(store: RecolorStore, version_id: UUID) -> None:
                 aspect_ratio=slot["aspect_ratio"],
                 product_image_path=source,
                 color_reference_path=color_ref,
-                additional_product_images=(("approved color trial", approved),) if approved else (),
             )
-            png, ext = await asyncio.to_thread(inspect_image, data, normalize=True)
-            object_key = f"assets/{job['tenant_id']}/{job['id']}/{version_id}.{ext}"
-            await storage.put_internal(object_key, png, "image/png")
+            del source, color_ref
+            png, fingerprint = await asyncio.to_thread(
+                _prepare_generated_image, data, slot["aspect_ratio"]
+            )
+            del data
+            object_key = f"assets/{job['tenant_id']}/{job['id']}/{version_id}.png"
+
+            async def save(file_keys: Iterable[str]) -> None:
+                for file_key in file_keys:
+                    previous = await storage.get_internal(file_key, max_bytes=MAX_IMAGE_BYTES)
+                    if previous is None:
+                        continue
+                    previous_fingerprint = await asyncio.to_thread(_history_fingerprint, previous)
+                    del previous
+                    if previous_fingerprint == fingerprint:
+                        raise RecolorError(
+                            409,
+                            "生成图与同色的其他图位完全重复，请检查本图位底图是否选对后手动重做",
+                        )
+                await storage.put_internal(object_key, png, "image/png")
+
+            await store.publish_generated(
+                version_id, model=model_used, file_key=object_key, save=save
+            )
     except RecolorError as exc:
         await store.finish(version_id, model=model_used, error=str(exc.detail))
     except TimeoutError:
@@ -274,5 +351,3 @@ async def generate_version(store: RecolorStore, version_id: UUID) -> None:
         await store.finish(
             version_id, model=model_used, error="图片生成或存储失败，请检查图片服务和文件存储"
         )
-    else:
-        await store.finish(version_id, model=model_used, file_key=object_key)

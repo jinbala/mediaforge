@@ -10,6 +10,7 @@ import {
   MessageSquare,
   Search,
   Settings,
+  SlidersHorizontal,
   X,
 } from 'lucide-react'
 
@@ -23,6 +24,7 @@ const nav = [
   { name: '亚马逊调研', href: '/research', icon: Search },
   { name: '图片创作', href: '/batch', icon: Sparkles },
   { name: '图库', href: '/gallery', icon: LibraryBig },
+  { name: '统一风格', href: '/style-unify', icon: SlidersHorizontal },
   { name: '任务列表', href: '/tasks', icon: ClipboardList },
   { name: '智能助手', href: '/agent', icon: MessageSquare },
   { name: '设置', href: '/settings/api-keys', icon: Settings },

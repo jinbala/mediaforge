@@ -20,6 +20,16 @@ export function sourceProductFields(product: ReferenceProduct) {
   }
 }
 
+export function manualProductImageFields(current: {
+  product_image_url: string
+  source_product_id?: string | null
+}, url: string) {
+  return {
+    product_image_url: url,
+    source_product_id: url === current.product_image_url ? current.source_product_id : null,
+  }
+}
+
 export const CATEGORY_OPTIONS: Option[] = [
   { value: '服装', label: '服装' },
   { value: '服饰', label: '服饰（历史类目）' },

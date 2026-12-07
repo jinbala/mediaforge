@@ -1,5 +1,6 @@
 import json
-from datetime import timedelta
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from uuid import UUID, uuid4
 
@@ -7,6 +8,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from mediaforge.db.gallery_trash import is_trashed
 from mediaforge.db.product_catalog import product_scope
 from mediaforge.db.tables import (
     AssetStatus,
@@ -20,7 +22,8 @@ from mediaforge.db.tables import (
     now_utc,
 )
 from mediaforge.models.job import OutputType
-from mediaforge.models.recolor import RecolorReview, RecolorSelection
+from mediaforge.models.recolor import RecolorLibraryImport, RecolorReview, RecolorSelection
+from mediaforge.storage import get_storage
 
 jobs = RecolorJobTable.__table__
 versions = RecolorVersionTable.__table__
@@ -30,6 +33,7 @@ assets = AssetTable.__table__
 source_jobs = JobTable.__table__
 audit = AuditLogTable.__table__
 ACTIVE = {"queued", "running"}
+GENERATED_KINDS = ("trial", "image")
 LEASE = timedelta(minutes=15)
 
 
@@ -81,24 +85,60 @@ def approved_trial(snapshot, rows, color_id):
     return None
 
 
-def delivery_selection(snapshot, rows, selection):
+def _creation_order(row):
+    return row["created_at"], row["version"], row["id"]
+
+
+def _final_order(row):
+    try:
+        reviewed_at = datetime.fromisoformat((row["review"] or {}).get("reviewed_at"))
+    except (TypeError, ValueError):
+        reviewed_at = None
+    if reviewed_at is not None and reviewed_at.tzinfo is None:
+        reviewed_at = reviewed_at.replace(tzinfo=UTC)
+    return reviewed_at is not None, reviewed_at, _creation_order(row)
+
+
+def delivery_slot(snapshot, color_id, slot_id):
+    return {
+        "color_id": color_id,
+        "slot_id": slot_id,
+        "color": next(item["name"] for item in snapshot["colors"] if item["id"] == color_id),
+        "slot": next(item["name"] for item in snapshot["slots"] if item["id"] == slot_id),
+    }
+
+
+def delivery_missing_files(missing, *, message, code="recolor_files_missing"):
+    labels = "、".join(f"{item['color']} · {item['slot']}" for item in missing)
+    return {"msg": f"{message}：{labels}", "code": code, "missing": missing}
+
+
+def delivery_selection(snapshot, rows, selection, *, expected_version_ids=None):
     final = []
     missing = []
     for color, slot in selected_pairs(snapshot, selection):
-        photo = next(
-            (r for r in matching(rows, "photo", color, slot) if r["is_final"] and r["file_key"]),
-            None,
+        photo = min(
+            (
+                r
+                for r in matching(rows, "photo", color, slot)
+                if r["previous_version_id"] is None
+                and r["is_final"]
+                and r["status"] == "ready"
+                and r["file_key"]
+            ),
+            key=_creation_order,
+            default=None,
         )
         if photo:
             final.append(photo)
             continue
         trial = approved_trial(snapshot, rows, color)
-        picked = next(
+        picked = max(
             (
                 r
                 for r in rows
                 if (
-                    r["kind"] in ("image", "trial")
+                    r["kind"] in GENERATED_KINDS
                     and r["color_id"] == color
                     and r["slot_id"] == slot
                     and trial
@@ -112,23 +152,59 @@ def delivery_selection(snapshot, rows, selection):
                     and (r["review"] or {}).get("decision") == "approved"
                 )
             ),
-            None,
+            key=_final_order,
+            default=None,
         )
         if picked:
             final.append(picked)
         else:
             missing.append(
                 {
-                    "color_id": color,
-                    "slot_id": slot,
-                    "color": next(
-                        item["name"] for item in snapshot["colors"] if item["id"] == color
-                    ),
-                    "slot": next(item["name"] for item in snapshot["slots"] if item["id"] == slot),
+                    **delivery_slot(snapshot, color, slot),
                     "reason": "no_final" if trial else "trial_not_approved",
                 }
             )
+    if expected_version_ids is not None and set(expected_version_ids) != {r["id"] for r in final}:
+        raise RecolorError(
+            409,
+            {
+                "code": "recolor_selection_changed",
+                "msg": "所选图位的定稿版本已变化，请刷新并核对定稿图后重试。",
+            },
+        )
     return final, missing
+
+
+def _generated_peer_file_keys(snapshot, rows, target):
+    ready = [
+        r
+        for r in reversed(rows)
+        if r["color_id"] == target["color_id"]
+        and r["kind"] in GENERATED_KINDS
+        and r["status"] == "ready"
+        and r["file_key"]
+    ]
+    trial = next(
+        (r for r in ready if r["kind"] == "trial" and r["slot_id"] == snapshot["trial_slot_id"]),
+        None,
+    )
+    approved_id = (
+        trial["id"] if trial and (trial["review"] or {}).get("decision") == "approved" else None
+    )
+    latest_by_kind = {}
+    for r in ready:
+        if r["slot_id"] == target["slot_id"] or (r["review"] or {}).get("decision") in {
+            "revise",
+            "discard",
+        }:
+            continue
+        if r["kind"] == "trial" and (trial is None or r["id"] != trial["id"]):
+            continue
+        if r["kind"] == "image" and (approved_id is None or r["trial_version_id"] != approved_id):
+            continue
+        latest_by_kind.setdefault((r["slot_id"], r["kind"]), r)
+
+    return list(dict.fromkeys(r["file_key"] for r in latest_by_kind.values()))
 
 
 class RecolorStore:
@@ -237,6 +313,7 @@ class RecolorStore:
                 assets.c.status == AssetStatus.success,
                 assets.c.output_type.in_([kind.value for kind in OutputType]),
                 assets.c.file_path.is_not(None),
+                ~is_trashed(tenant_id, "generated", assets.c.asset_id),
             )
         )
         if source_job_id is not None:
@@ -346,7 +423,9 @@ class RecolorStore:
                     *context, UUID(subject), RecolorReview.model_validate(payload)
                 )
             elif action == "import":
-                result = await self._import(conn, job, rows, payload)
+                result = await self._import(
+                    conn, job, rows, RecolorLibraryImport.model_validate(payload)
+                )
             else:
                 raise ValueError(f"Unknown recolor action: {action}")
             await conn.execute(
@@ -442,6 +521,8 @@ class RecolorStore:
     async def _redo(self, conn, job, rows, user_id, version_id, instruction):
         prior = self._find(rows, version_id)
         kind, color, slot = prior["kind"], prior["color_id"], prior["slot_id"]
+        if kind == "photo":
+            raise RecolorError(409, "目标色实拍不能重做")
         if matching(rows, kind, color, slot)[-1]["id"] != version_id or prior["status"] in ACTIVE:
             raise RecolorError(409, "只能重做最新且已结束的版本")
         trial = approved_trial(job["snapshot"], rows, color) if kind == "image" else None
@@ -465,11 +546,12 @@ class RecolorStore:
 
     async def _review(self, conn, job, rows, user_id, version_id, review):
         row = self._find(rows, version_id)
+        kind, color, slot = row["kind"], row["color_id"], row["slot_id"]
+        if kind == "photo":
+            raise RecolorError(409, "目标色实拍不能审核")
         if row["status"] != "ready" or not row["file_key"]:
             raise RecolorError(409, "尚无可审核的图片")
-        kind, color, slot = row["kind"], row["color_id"], row["slot_id"]
-        candidates = matching(rows, kind, color, slot)
-        if kind == "trial" and candidates[-1]["id"] != version_id:
+        if kind == "trial" and matching(rows, kind, color, slot)[-1]["id"] != version_id:
             raise RecolorError(409, "只能审核最新试色版本")
         trial = approved_trial(job["snapshot"], rows, color) if kind == "image" else None
         if (
@@ -482,13 +564,12 @@ class RecolorStore:
             await conn.execute(
                 update(versions)
                 .where(
-                    versions.c.id.in_(
-                        [
-                            candidate["id"]
-                            for candidate in candidates
-                            if candidate["is_final"] or candidate["id"] == version_id
-                        ],
-                    )
+                    versions.c.job_id == job["id"],
+                    versions.c.color_id == color,
+                    versions.c.slot_id == slot,
+                    versions.c.kind.in_(GENERATED_KINDS),
+                    versions.c.id != version_id,
+                    versions.c.is_final.is_(True),
                 )
                 .values(is_final=False)
             )
@@ -509,9 +590,12 @@ class RecolorStore:
         )
         return {"version_id": str(version_id), "review": data}
 
-    async def _import(self, conn, job, rows, payload):
-        selection = RecolorSelection(color_ids=[payload["color_id"]], slot_ids=payload["slot_ids"])
-        final, missing = delivery_selection(job["snapshot"], rows, selection)
+    async def _import(self, conn, job, rows, payload: RecolorLibraryImport):
+        snapshot = job["snapshot"]
+        selection = RecolorSelection(color_ids=[payload.color_id], slot_ids=payload.slot_ids)
+        final, missing = delivery_selection(
+            snapshot, rows, selection, expected_version_ids=payload.expected_version_ids
+        )
         if missing:
             raise RecolorError(409, {"msg": "只有已定稿图片可入库", "missing": missing})
         target = (
@@ -520,7 +604,7 @@ class RecolorStore:
                     select(products)
                     .where(
                         product_scope("private", job["tenant_id"]),
-                        products.c.document_id == payload["target_product_id"],
+                        products.c.document_id == payload.target_product_id,
                     )
                     .with_for_update()
                 )
@@ -530,11 +614,23 @@ class RecolorStore:
         )
         if target is None:
             raise RecolorError(404, "找不到当前工作区的目标商品")
-        color = next(
-            item["name"] for item in job["snapshot"]["colors"] if item["id"] == payload["color_id"]
-        )
+        color = next(item["name"] for item in snapshot["colors"] if item["id"] == payload.color_id)
         if target["color"].strip().casefold() != color.casefold():
             raise RecolorError(409, "目标商品颜色与定稿颜色不一致")
+        storage = get_storage()
+        for row in final:
+            if not await storage.get_internal(row["file_key"]):
+                missing.append(
+                    {
+                        **delivery_slot(snapshot, row["color_id"], row["slot_id"]),
+                        "version_id": str(row["id"]),
+                        "reason": "file_missing",
+                    }
+                )
+        if missing:
+            raise RecolorError(
+                409, delivery_missing_files(missing, message="未入库，定稿文件不可用")
+            )
         urls = [f"/api/v1/files/{row['file_key']}" for row in final]
         gallery = list(dict.fromkeys([*(target["gallery_image_urls"] or []), *urls]))
         old_sources = list(target["gallery_image_sources"] or [])
@@ -600,23 +696,67 @@ class RecolorStore:
                 )
             return job, row, trial
 
-    async def finish(self, version_id, *, model=None, file_key=None, error=None):
+    @staticmethod
+    async def _lock_version_job(conn, version_id):
+        job_id = select(versions.c.job_id).where(versions.c.id == version_id).scalar_subquery()
+        query = select(jobs).where(jobs.c.id == job_id).with_for_update()
+        return (await conn.execute(query)).mappings().one_or_none()
+
+    async def publish_generated(
+        self,
+        version_id: UUID,
+        *,
+        model: str | None,
+        file_key: str,
+        save: Callable[[list[str]], Awaitable[None]],
+    ) -> bool:
+        if not file_key:
+            raise ValueError("file_key is required to publish a generated version")
         async with self.engine.begin() as conn:
-            await conn.execute(
-                update(versions)
+            job = await self._lock_version_job(conn, version_id)
+            if job is None:
+                return False
+            query = (
+                select(versions)
                 .where(
                     versions.c.id == version_id,
+                    versions.c.job_id == job["id"],
                     versions.c.status == "running",
+                    versions.c.kind.in_(GENERATED_KINDS),
                 )
-                .values(
-                    status="ready" if file_key else "failed",
-                    file_key=file_key,
-                    model_used=model,
-                    error=error,
-                    lease_until=None,
-                    updated_at=now_utc(),
-                )
+                .with_for_update()
             )
+            target = (await conn.execute(query)).mappings().one_or_none()
+            if target is None:
+                return False
+            rows = await self._versions(conn, job["id"])
+            await save(_generated_peer_file_keys(job["snapshot"], rows, target))
+            await self._finish(conn, version_id, model=model, file_key=file_key, error=None)
+        return True
+
+    async def finish(self, version_id, *, model=None, file_key=None, error=None):
+        async with self.engine.begin() as conn:
+            if file_key and await self._lock_version_job(conn, version_id) is None:
+                return
+            await self._finish(conn, version_id, model=model, file_key=file_key, error=error)
+
+    @staticmethod
+    async def _finish(conn, version_id, *, model, file_key, error):
+        await conn.execute(
+            update(versions)
+            .where(
+                versions.c.id == version_id,
+                versions.c.status == "running",
+            )
+            .values(
+                status="ready" if file_key else "failed",
+                file_key=file_key,
+                model_used=model,
+                error=error,
+                lease_until=None,
+                updated_at=now_utc(),
+            )
+        )
 
     async def recover_queue(self, limit=24):
         now = now_utc()

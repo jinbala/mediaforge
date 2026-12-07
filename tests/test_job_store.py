@@ -1,11 +1,14 @@
 import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 
 from mediaforge.db import AssetStatus, JobStatus
+from mediaforge.db import redis_client as redis_module
 from mediaforge.db.job_store import JobStore
 from mediaforge.models.job import BatchSubmitPayload, SkuInput
+from mediaforge.orchestrator.tasks import _run_async
 
 TENANT_ID = "550e8400-e29b-41d4-a716-446655440000"
 
@@ -106,3 +109,39 @@ async def test_partial_fail_status(db_engine, redis_client):
     await store.finalize_job(job_id, success=1, failed=1)
     job = await store.get_job(job_id)
     assert job["status"] == JobStatus.partial_fail
+
+
+def test_worker_releases_progress_redis_client_before_replacing_event_loop(monkeypatch):
+    publications = []
+    closed = []
+
+    class LoopBoundRedis:
+        def __init__(self, *_args, **_kwargs):
+            self.loop = asyncio.get_running_loop()
+
+        async def publish(self, channel, data):
+            assert asyncio.get_running_loop() is self.loop
+            publications.append((channel, json.loads(data)))
+
+        async def close(self):
+            assert asyncio.get_running_loop() is self.loop
+            closed.append(self)
+
+    factory = AsyncMock(side_effect=LoopBoundRedis)
+    monkeypatch.setattr(redis_module, "_redis", None)
+    monkeypatch.setattr(redis_module.redis, "from_url", factory)
+
+    async def publish(event, *, fail=False):
+        client = await redis_module.get_redis()
+        await client.publish("job:example", json.dumps({"event": event}))
+        if fail:
+            raise ValueError("test worker failure")
+
+    with pytest.raises(ValueError, match="test worker failure"):
+        _run_async(publish("progress", fail=True))
+    _run_async(publish("done"))
+
+    assert publications == [("job:example", {"event": "progress"}), ("job:example", {"event": "done"})]
+    assert factory.await_count == len(closed) == 2
+    assert closed[0].loop is not closed[1].loop
+    assert redis_module._redis is None

@@ -11,7 +11,9 @@ import { ApiError } from '@/lib/api'
 import { newRecolorKey, RECOLOR_PAGE_SIZE, recolorApi, recolorError, type Idempotent } from '@/lib/recolor-api'
 import { useAuth } from '@/store/auth'
 
-export function RecolorWorkflow({ source, onImported }: { source?: RecolorSource; onImported: (result: ImportResult) => void }) {
+export function RecolorWorkflow({ source, onImported, onViewGallery }: {
+  source?: RecolorSource; onImported: (result: ImportResult) => void; onViewGallery?: (jobId: string) => void
+}) {
   const role = useAuth((state) => state.user?.role)
   const capabilities = {
     generate: role === 'admin' || role === 'operator',
@@ -23,6 +25,7 @@ export function RecolorWorkflow({ source, onImported }: { source?: RecolorSource
   const [view, setView] = useState<'plan' | 'history'>('plan')
   const [jobId, setJobId] = useState<string>()
   const [draftRevision, setDraftRevision] = useState(0)
+  const galleryJob = useRef<string | null>(null)
   const keys = useRef(new Map<string, string>())
   const transact: Idempotent = async (signature, operation) => {
     const key = keys.current.get(signature) ?? newRecolorKey()
@@ -48,7 +51,11 @@ export function RecolorWorkflow({ source, onImported }: { source?: RecolorSource
 
   return <Dialog open={open} onOpenChange={changeOpen}>
     <DialogTrigger asChild><Button variant={source ? 'default' : 'outline'} size={source ? 'sm' : 'default'} disabled={Boolean(source && (!source.assets.length || !capabilities.generate))}><Palette aria-hidden="true" />{source ? `批量复色（${source.assets.length} 张）` : '复色任务历史'}</Button></DialogTrigger>
-    <DialogContent className="flex max-h-[92dvh] w-[calc(100%-1rem)] max-w-5xl flex-col overflow-y-auto rounded-lg p-4 sm:p-6" onInteractOutside={(event) => event.preventDefault()} onEscapeKeyDown={(event) => { if (busy) event.preventDefault() }}>
+    <DialogContent className="flex max-h-[92dvh] w-[calc(100%-1rem)] max-w-5xl flex-col overflow-y-auto rounded-lg p-4 sm:p-6" onInteractOutside={(event) => event.preventDefault()} onEscapeKeyDown={(event) => { if (busy) event.preventDefault() }} onCloseAutoFocus={(event) => {
+      const id = galleryJob.current
+      galleryJob.current = null
+      if (id && onViewGallery) { event.preventDefault(); onViewGallery(id) }
+    }}>
       <DialogHeader className="pr-6"><DialogTitle>{source ? '批量复色' : '复色任务历史'}</DialogTitle><DialogDescription>{source ? '从手动选中的图库原图创建复色任务。关闭窗口会保留图库选图，但不会保存未提交的方案设置。' : '查看工作区内的复色任务、逐色试色审核与交付进度。'}</DialogDescription></DialogHeader>
       <nav className="flex flex-wrap gap-2" aria-label="复色工作区">
         {capabilities.generate && source && <Button variant={view === 'plan' ? 'default' : 'outline'} size="sm" aria-pressed={view === 'plan'} disabled={busy} onClick={() => setView('plan')}>新建方案</Button>}
@@ -59,7 +66,11 @@ export function RecolorWorkflow({ source, onImported }: { source?: RecolorSource
       }} /></div>}
       {view === 'history' && (jobId ? <>
         <div><Button size="sm" variant="ghost" disabled={busy} onClick={() => setJobId(undefined)}>返回任务列表</Button></div>
-        <RecolorJobView key={jobId} id={jobId} capabilities={capabilities} transact={transact} onBusy={setBusy} onImported={onImported} />
+        <RecolorJobView key={jobId} id={jobId} capabilities={capabilities} transact={transact} onBusy={setBusy} onImported={onImported} onViewGallery={onViewGallery && ((id) => {
+          if (busy) return
+          galleryJob.current = id
+          setOpen(false)
+        })} />
       </> : <JobHistory onSelect={setJobId} />)}
     </DialogContent>
   </Dialog>

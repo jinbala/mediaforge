@@ -20,7 +20,7 @@ from mediaforge.gateway.dependencies import check_role, get_current_principal, g
 from mediaforge.models.job import generation_slots
 from mediaforge.models.tenant import Tenant
 from mediaforge.models.user import User
-from mediaforge.storage import get_storage
+from mediaforge.storage import ObjectTooLargeError, get_storage
 
 router = APIRouter(prefix="/api/v1/tasks")
 jobs = JobTable.__table__
@@ -177,13 +177,14 @@ async def export_images(
                 if not object_key.startswith(own_prefix):
                     manifest["missing"].append({**slot, "reason": "定稿文件不可读取"})
                     continue
-                data = await storage.get_internal(object_key)
+                try:
+                    data = await storage.get_internal(object_key, max_bytes=MAX_EXPORT_BYTES - total_bytes)
+                except ObjectTooLargeError as exc:
+                    raise HTTPException(status_code=413, detail="交付文件超过 256 MB，请按 SKU 或平台拆分导出") from exc
                 if not data:
                     manifest["missing"].append({**slot, "reason": "定稿文件缺失"})
                     continue
                 total_bytes += len(data)
-                if total_bytes > MAX_EXPORT_BYTES:
-                    raise HTTPException(status_code=413, detail="交付文件超过 256 MB，请按 SKU 或平台拆分导出")
                 platform_name, _, variant = platform.partition(":")
                 name = f"{_filename_part(sku_id)}/{_filename_part(platform_name)}/{_filename_part(variant or output)}-{final['asset_id'].hex[:8]}{PurePosixPath(object_key).suffix.lower()}"
                 zip_file.writestr(name, data)

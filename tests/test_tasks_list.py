@@ -16,6 +16,7 @@ from zipfile import ZipFile  # noqa: E402
 
 import pytest  # noqa: E402
 import pytest_asyncio  # noqa: E402
+from botocore.exceptions import ClientError  # noqa: E402
 from fakeredis.aioredis import FakeRedis  # noqa: E402
 from fastapi import Depends, HTTPException  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -26,7 +27,7 @@ from sqlalchemy.ext.asyncio import create_async_engine  # noqa: E402
 
 from mediaforge.db import AssetStatus  # noqa: E402
 from mediaforge.db.job_store import JobStore  # noqa: E402
-from mediaforge.db.tables import Base, JobItemTable  # noqa: E402
+from mediaforge.db.tables import Base, JobItemTable, JobTable  # noqa: E402
 from mediaforge.gateway.dependencies import (  # noqa: E402
     get_job_store,
     get_current_principal,
@@ -40,6 +41,7 @@ from mediaforge.models.tenant import Tenant, TenantPlan  # noqa: E402
 from mediaforge.models.user import User  # noqa: E402
 from mediaforge.orchestrator import dispatcher, onboarding  # noqa: E402
 from mediaforge.orchestrator import nodes, tasks as worker_tasks  # noqa: E402
+from mediaforge.storage import MinioStorage  # noqa: E402
 from mediaforge.workers.image.base import BaseImageWorker  # noqa: E402
 
 TENANT_ID = UUID("550e8400-e29b-41d4-a716-446655440000")
@@ -96,6 +98,45 @@ async def client():
         app.dependency_overrides.clear()
         await redis.aclose()
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_http_detail_keeps_qc_attempt_then_reports_terminal_failure_without_sse(client, monkeypatch):
+    store = client.store
+    payload = _make_payload()
+    sku_id = payload.skus[0].sku_id
+    job_id = await store.create_job(str(TENANT_ID), payload)
+    route = f"/api/v1/tasks/{job_id}"
+    await store.start_job(job_id)
+    assert await store.start_job_item(job_id, sku_id)
+    slot = dict(job_id=job_id, tenant_id=str(TENANT_ID), sku_id=sku_id,
+                output_type="main_image", platform="amazon", model_used="test", status=AssetStatus.failed)
+    qc_error = '生成图质量检查未通过: {"product_consistency":30}'
+    await store.add_asset(**slot, file_path="/qc-attempt.png", error_msg=qc_error)
+
+    running = client.get(route).json()
+    assert (running["status"], running["done_skus"], running["finished_at"]) == ("running", 0, None)
+    assert (running["job_items"][0]["status"], running["job_items"][0]["failed_assets"]) == ("running", 0)
+    qc_asset, = running["assets"]
+    assert (qc_asset["file_path"], qc_asset["error_msg"]) == ("/qc-attempt.png", qc_error)
+
+    publish = AsyncMock(side_effect=ConnectionError("progress transport unavailable"))
+    monkeypatch.setattr(store.redis, "publish", publish)
+    await store.add_asset(**slot, error_msg="Connection error.")
+    await store.complete_job_item(job_id, sku_id, completed_assets=0, failed_assets=1, error_msg="Connection error.")
+    publish.assert_awaited_once()
+    assert json.loads(publish.call_args.args[1])["event"] == "done"
+
+    terminal = client.get(route).json()
+    assert terminal["status"] == "failed"
+    assert terminal["done_skus"] == 1
+    assert terminal["finished_at"]
+    item, = terminal["job_items"]
+    assert (item["status"], item["failed_assets"], item["error_msg"]) == ("failed", 1, "Connection error.")
+    assert qc_asset in terminal["assets"]
+    assert {(asset["file_path"], asset["error_msg"]) for asset in terminal["assets"]} == {
+        ("/qc-attempt.png", qc_error), (None, "Connection error."),
+    }
 
 
 @pytest.mark.asyncio
@@ -157,6 +198,46 @@ async def test_retry_task_reuses_failed_skus_and_deduplicates_requests(client, m
     assert [(event["job_id"], event["sku_id"]) for event in exceptions] == [(retry_id, partial.sku_id)]
     overview = client.get("/api/v1/tasks/overview").json()
     assert [entry["job_id"] for entry in overview["attention_jobs"]] == [retry_id]
+
+
+@pytest.mark.asyncio
+async def test_overview_finds_old_actionable_failures_beyond_latest_hundred(client):
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(days=8)
+
+    def job_row(created_at, status, **changes):
+        return dict(job_id=uuid4(), tenant_id=TENANT_ID, source="batch", idempotency_key=None,
+                    total_skus=1, input_data={}, created_at=created_at, status=status) | changes
+
+    recent = [job_row(now - timedelta(seconds=i), "done" if i else "running") for i in range(101)]
+    eligible = [job_row(old - timedelta(seconds=i), "failed") for i in range(9)]
+    legacy = job_row(old + timedelta(minutes=1), "failed")
+    retried = job_row(old + timedelta(minutes=1), "partial_fail")
+    legacy_retry = job_row(old + timedelta(minutes=2), "running", source="retry",
+                           idempotency_key=f"retry:{legacy['job_id']}")
+    finished_retry = job_row(old + timedelta(minutes=2), "done", source="retry",
+                             idempotency_key=f"retry:{retried['job_id']}")
+    foreign_retry = job_row(now, "pending", tenant_id=OTHER_TENANT_ID, source="retry",
+                            idempotency_key=f"retry:{eligible[0]['job_id']}")
+    async with client.store.engine.begin() as connection:
+        await connection.execute(JobTable.__table__.insert(), [
+            *recent, *eligible, legacy, retried, legacy_retry, finished_retry, foreign_retry,
+            job_row(now, "failed", tenant_id=OTHER_TENANT_ID), job_row(now, "failed", source="demo"),
+        ])
+        await connection.execute(JobItemTable.__table__.insert(), [
+            dict(job_id=retried["job_id"], sku_id="SKU-001", status="failed"),
+            dict(job_id=finished_retry["job_id"], sku_id="SKU-001", status="done"),
+            dict(job_id=eligible[1]["job_id"], sku_id="SKU-001", status="failed"),
+        ])
+
+    response = client.get("/api/v1/tasks/overview")
+    assert response.status_code == 200, response.text
+    overview = response.json()
+    assert [row["job_id"] for row in overview["attention_jobs"]] == [str(row["job_id"]) for row in eligible[:8]]
+    assert [row["job_id"] for row in overview["recent_jobs"]] == [str(row["job_id"]) for row in recent[:10]]
+    assert [row["job_id"] for row in overview["active_jobs"]] == [str(recent[0]["job_id"])]
+    assert overview["metrics"]["task_count_7d"] == len(recent)
+    assert overview["metrics"]["active_jobs"] == 2
 
 
 @pytest.mark.asyncio
@@ -252,6 +333,72 @@ async def test_review_and_export_only_selected_final_version(client, monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first_size, second, length, allow_partial, status, bytes_read", [
+    pytest.param(4, b"oversize", 8, True, 413, 0, id="known-length-overflow"),
+    pytest.param(4, b"oversize", None, True, 413, 5, id="unknown-length-overflow"),
+    pytest.param(8, b"oversize", None, True, 413, 1, id="no-budget-left"),
+    pytest.param(4, b"fits", None, False, 200, 4, id="exact-fit"),
+    pytest.param(8, None, None, False, 409, 0, id="missing-at-limit"),
+    pytest.param(8, None, None, True, 200, 0, id="missing-at-limit-partial"),
+])
+async def test_export_bounds_storage_reads(client, monkeypatch, first_size, second, length, allow_partial, status, bytes_read):
+    store = client.store
+    payload = _make_payload()
+    payload.skus.append(payload.skus[0].model_copy(update={"sku_id": "SKU-002"}))
+    job_id = await store.create_job(str(TENANT_ID), payload)
+    route = f"/api/v1/tasks/{job_id}"
+    keys = [f"assets/{TENANT_ID}/{job_id}/{sku.sku_id}.png" for sku in payload.skus]
+    for sku, key in zip(payload.skus, keys, strict=True):
+        asset_id = await store.add_asset(
+            job_id=job_id, tenant_id=str(TENANT_ID), sku_id=sku.sku_id,
+            output_type="main_image", platform="amazon", model_used="test",
+            status=AssetStatus.success, file_path=f"/api/v1/files/{key}",
+        )
+        response = client.put(f"{route}/reviews/{asset_id}", json={"decision": "approved", "final": True})
+        assert response.status_code == 200, response.text
+
+    first_body = BytesIO(b"a" * first_size)
+    first_stream = AsyncMock()
+    first_stream.read.side_effect = first_body.read
+    second_body = BytesIO(second or b"")
+    second_stream = AsyncMock()
+    second_stream.read.side_effect = second_body.read
+    s3 = AsyncMock()
+    s3.__aenter__.return_value = s3
+    s3.get_object.side_effect = [
+        {"Body": first_stream, "ContentLength": first_size},
+        {"Body": second_stream, "ContentLength": length} if second is not None
+        else ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject"),
+    ]
+    storage = object.__new__(MinioStorage)
+    storage.bucket = "media"
+    storage.public_base_url = ""
+    monkeypatch.setattr(storage, "_client", lambda: s3)
+    monkeypatch.setattr(task_review, "get_storage", lambda: storage)
+    monkeypatch.setattr(task_review, "MAX_EXPORT_BYTES", 8)
+
+    response = client.post(f"{route}/export", json={"allow_partial": allow_partial})
+    assert response.status_code == status, response.text
+    assert [call.kwargs["Key"] for call in s3.get_object.await_args_list] == keys
+    assert second_body.tell() == bytes_read
+    if second is not None:
+        second_stream.__aexit__.assert_awaited_once()
+    if not bytes_read:
+        second_stream.read.assert_not_awaited()
+    if status == 200:
+        with ZipFile(BytesIO(response.content)) as archive:
+            manifest = json.loads(archive.read("manifest.json"))
+            assert [archive.read(row["file"]) for row in manifest["files"]] == (
+                [first_body.getvalue(), second] if second is not None else [first_body.getvalue()]
+            )
+        assert [row["reason"] for row in manifest["missing"]] == (["定稿文件缺失"] if second is None else [])
+    elif status == 409:
+        assert response.json()["detail"]["missing"][0]["reason"] == "定稿文件缺失"
+    else:
+        assert "256 MB" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
 async def test_review_sample_and_delivery_roles(client, monkeypatch):
     data = {}
 
@@ -267,7 +414,7 @@ async def test_review_sample_and_delivery_roles(client, monkeypatch):
     storage = Mock(public_base_url="")
     storage.save_upload = AsyncMock(side_effect=save_upload)
     storage.save_asset = AsyncMock(side_effect=save_asset)
-    storage.get_internal = AsyncMock(side_effect=data.get)
+    storage.get_internal = AsyncMock(side_effect=lambda key, *, max_bytes: data.get(key))
     monkeypatch.setattr(onboarding, "get_storage", lambda: storage)
     monkeypatch.setattr(task_review, "get_storage", lambda: storage)
     tenant = Tenant(tenant_id=TENANT_ID, name="Test", api_key_hash="", plan=TenantPlan.pro)
@@ -383,6 +530,34 @@ async def test_worker_loss_reconciles_persisted_slots_and_leaves_live_sku_alone(
     assert (detail["job_items"][0]["completed_assets"], detail["job_items"][0]["failed_assets"]) == (1, 1)
     assert [(a["platform"], a["status"]) for a in detail["assets"]] == [("amazon", "success"), ("pinduoduo", "failed")]
     assert detail["assets"][0]["asset_id"] == existing
+
+
+@pytest.mark.asyncio
+async def test_gallery_single_image_repair_reuses_saved_model_settings(client, monkeypatch):
+    store = client.store
+    sku = SkuInput.model_validate({
+        **_make_payload().skus[0].model_dump(),
+        "product_image_url": f"/api/v1/files/uploads/{TENANT_ID}/{uuid4().hex}.png",
+        "reference_mode": "none",
+        "gallery_reference_asset_id": uuid4(),
+        "model_preference": "female",
+        "gallery_hide_model_face": True,
+    })
+    job = await store.create_job(str(TENANT_ID), BatchSubmitPayload(skus=[sku]))
+    asset_id = await store.add_asset(
+        job_id=job, tenant_id=str(TENANT_ID), sku_id=sku.sku_id,
+        output_type="main_image", platform="amazon", model_used="test",
+        status=AssetStatus.failed, error_msg="模特偏好匹配未通过",
+    )
+    await store.complete_job_item(job, sku.sku_id, completed_assets=0, failed_assets=1)
+    publish = Mock()
+    monkeypatch.setattr(worker_tasks.process_sku, "apply_async", publish)
+    response = client.post(f"/api/v1/tasks/{job}/repair-images", json={"asset_ids": [asset_id]})
+    assert response.status_code == 202, response.text
+    publish.assert_called_once()
+    args = publish.call_args.kwargs["args"]
+    assert args[0] == job and args[2] == sku.model_dump(mode="json")
+    assert args[-1]["outputs"] == {"main_image": ["amazon"]}
 
 
 @pytest.mark.asyncio

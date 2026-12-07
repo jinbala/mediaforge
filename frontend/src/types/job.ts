@@ -50,6 +50,8 @@ export type SkuInput = {
   amazon_image_references?: AmazonImageReferences
   presentation_mode: PresentationMode
   model_preference: ModelPreference
+  readonly gallery_reference_asset_id?: string | null
+  readonly gallery_hide_model_face?: boolean
   model_body_type?: ModelBodyType
   market: string
   aspect_ratio: AspectRatio

@@ -21,12 +21,14 @@ from mediaforge.gateway.routers import (
     auth,
     batch,
     gallery,
+    gallery_templates,
     image_provider,
     models,
     operations,
     products,
     rag,
     recolor,
+    style_unify,
     task_review,
     tasks,
     tenant,
@@ -143,10 +145,12 @@ app.include_router(auth.router)
 app.include_router(batch.router)
 app.include_router(image_provider.router)
 app.include_router(gallery.router)
+app.include_router(gallery_templates.router)
 app.include_router(models.router)
 app.include_router(operations.router)
 app.include_router(products.router)
 app.include_router(recolor.router)
+app.include_router(style_unify.router)
 app.include_router(tasks.router)
 app.include_router(task_review.router)
 app.include_router(tenant.router)

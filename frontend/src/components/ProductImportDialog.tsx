@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } fro
 import { AlertTriangle, Check, CheckCircle2, Download, FileSpreadsheet, FolderOpen, ImageIcon, Link2, Loader2, Plus, ShoppingBag, UploadCloud } from 'lucide-react'
 import { AmazonProductImport } from '@/components/AmazonProductImport'
 import { ProductLinkImport } from '@/components/ProductLinkImport'
+import { ProductSingleImageImport } from '@/components/ProductSingleImageImport'
 
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -53,7 +54,8 @@ export function ProductImportDialog({ open, onOpenChange, onImported, onComplete
   const pendingManualSku = useRef<string | null>(null)
   const acceptedInSession = useRef(false)
 
-  const [mode, setMode] = useState<'table' | 'link' | 'amazon'>('link')
+  const [mode, setMode] = useState<'table' | 'link' | 'amazon' | 'image'>('link')
+  const [singleImageSeed, setSingleImageSeed] = useState<File | null>(null)
   const [catalog, setCatalog] = useState<File | null>(null)
   const [preview, setPreview] = useState<ProductImportPreview | null>(null)
   const [images, setImages] = useState<File[]>([])
@@ -247,7 +249,14 @@ export function ProductImportDialog({ open, onOpenChange, onImported, onComplete
   function acceptImport(count: number, batchId?: string) {
     acceptedInSession.current = true
     setAccepted(count)
+    setSingleImageSeed(null)
     onImported(batchId)
+  }
+
+  function openSingleImage() {
+    if (mode === 'image') return
+    setSingleImageSeed(mode === 'table' && images.length === 1 ? images[0] : null)
+    setMode('image')
   }
 
   function changeOpen(next: boolean) {
@@ -257,6 +266,7 @@ export function ProductImportDialog({ open, onOpenChange, onImported, onComplete
       acceptedInSession.current = false
       setAccepted(null)
       setDragging(null)
+      setSingleImageSeed(null)
     }
     onOpenChange(next)
     if (completed) onCompleted()
@@ -270,6 +280,7 @@ export function ProductImportDialog({ open, onOpenChange, onImported, onComplete
           <DialogDescription>
             {mode === 'link' ? '粘贴拼多多、抖音商城或 17 网链接，读取商品主图和可获取的轮播图。'
               : mode === 'amazon' ? '粘贴亚马逊美国站榜单或单品链接，按需选择参考商品和图片。'
+              : mode === 'image' ? '选择一张本地图片，填写 SKU 和商品名称，无需表格或链接。'
               : '上传商品表格，核对每个 SKU 的图片后提交。'}
           </DialogDescription>
           {accepted === null && (
@@ -282,6 +293,9 @@ export function ProductImportDialog({ open, onOpenChange, onImported, onComplete
               </Button>
               <Button size="sm" variant={mode === 'table' ? 'secondary' : 'ghost'} aria-pressed={mode === 'table'} disabled={importing} onClick={() => setMode('table')}>
                 <FileSpreadsheet className="mr-1.5 h-4 w-4" />表格导入
+              </Button>
+              <Button size="sm" variant={mode === 'image' ? 'secondary' : 'ghost'} aria-pressed={mode === 'image'} disabled={importing} onClick={openSingleImage}>
+                <ImageIcon className="mr-1.5 h-4 w-4" />单图导入
               </Button>
             </div>
           )}
@@ -297,6 +311,8 @@ export function ProductImportDialog({ open, onOpenChange, onImported, onComplete
           <ProductLinkImport importing={importing} onImportingChange={setImporting} onAccepted={acceptImport} />
         ) : mode === 'amazon' ? (
           <AmazonProductImport importing={importing} onImportingChange={setImporting} onAccepted={acceptImport} />
+        ) : mode === 'image' ? (
+          <ProductSingleImageImport initialPhoto={singleImageSeed} importing={importing} onImportingChange={setImporting} onAccepted={acceptImport} />
         ) : (
           <div className="min-h-0 space-y-4 overflow-y-auto px-5 py-4 sm:px-6">
             <div className="grid gap-3 sm:grid-cols-2">
@@ -348,6 +364,9 @@ export function ProductImportDialog({ open, onOpenChange, onImported, onComplete
                   }}>清空图片</button>}
                 </div>
                 {imageNotice && <p className="mt-2 text-xs text-amber-500" role="status">{imageNotice}</p>}
+                {!catalog && images.length === 1 && <p className="mt-2 text-xs text-muted-foreground">
+                  没有表格？<button type="button" className="text-primary underline underline-offset-2" onClick={openSingleImage}>改用单图导入</button>
+                </p>}
               </div>
             </div>
 

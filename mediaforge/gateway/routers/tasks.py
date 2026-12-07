@@ -27,6 +27,7 @@ from mediaforge.orchestrator.tasks import process_sku
 from mediaforge.workers.platform_rules import platform_rule_version
 
 router = APIRouter(prefix="/api/v1/tasks")
+_ACTIVE_JOB_STATUSES = ("pending", "running")
 _RETRYABLE_STATUSES = {"failed", "partial_fail"}
 _TERMINAL_STATUSES = {"done", *_RETRYABLE_STATUSES}
 
@@ -70,17 +71,23 @@ def _exception_code(error: str | None) -> str:
     return "generation_failed"
 
 
-def _sku_has_follow_up(job, item):
-    retry = job.alias("retry")
-    retry_item = item.alias("retry_item")
+def _follow_up_conditions(job, retry):
     # PostgreSQL renders dashed UUIDs and SQLite stores the same UUIDs without dashes.
     parent_key = "retry:" + func.replace(cast(job.c.job_id, String), "-", "")
-    return select(retry_item.c.job_id).select_from(
-        retry.join(retry_item, retry_item.c.job_id == retry.c.job_id)
-    ).where(
+    return (
         retry.c.tenant_id == job.c.tenant_id,
         retry.c.source == "retry",
         func.replace(retry.c.idempotency_key, "-", "") == parent_key,
+    )
+
+
+def _sku_has_follow_up(job, item):
+    retry = job.alias("retry")
+    retry_item = item.alias("retry_item")
+    return select(retry_item.c.job_id).select_from(
+        retry.join(retry_item, retry_item.c.job_id == retry.c.job_id)
+    ).where(
+        *_follow_up_conditions(job, retry),
         retry_item.c.sku_id == item.c.sku_id,
         retry_item.c.status != "cancelled",
     ).correlate(job, item).exists()
@@ -268,27 +275,35 @@ async def task_overview(
         asset.c.tenant_id == tenant.tenant_id,
         asset.c.job_id.in_(select(job.c.job_id).where(*tenant_jobs)),
     )
-    job_items = select(item.c.job_id).where(item.c.job_id == job.c.job_id)
+    job_items = select(item.c.job_id).where(item.c.job_id == job.c.job_id).correlate(job)
+    open_failed_items = job_items.where(
+        item.c.status.in_(_RETRYABLE_STATUSES), ~_sku_has_follow_up(job, item),
+    ).exists()
+    retry = job.alias("legacy_retry")
+    active_follow_up = select(retry.c.job_id).where(
+        *_follow_up_conditions(job, retry), retry.c.status.in_(_ACTIVE_JOB_STATUSES),
+    ).correlate(job).exists()
     async with store.engine.connect() as connection:
         jobs = (
             await connection.execute(
-                select(
-                    job,
-                    job_items.exists().label("has_job_items"),
-                    job_items.where(
-                        item.c.status.in_(_RETRYABLE_STATUSES), ~_sku_has_follow_up(job, item),
-                    ).exists().label("has_open_failed_items"),
-                )
+                select(job)
                 .where(*tenant_jobs)
                 .order_by(job.c.created_at.desc())
                 .limit(100)
             )
         ).mappings().all()
+        attention_jobs = (await connection.execute(
+            select(job).where(
+                *tenant_jobs,
+                job.c.status.in_(_RETRYABLE_STATUSES),
+                or_(open_failed_items, ~job_items.exists() & ~active_follow_up),
+            ).order_by(job.c.created_at.desc()).limit(8)
+        )).mappings().all()
         window_jobs = (await connection.execute(select(
             job.c.input_data, job.c.started_at, job.c.finished_at,
         ).where(*tenant_jobs, job.c.created_at >= since))).mappings().all()
         active_count = await connection.scalar(select(func.count()).select_from(job).where(
-            *tenant_jobs, job.c.status.in_(("pending", "running")),
+            *tenant_jobs, job.c.status.in_(_ACTIVE_JOB_STATUSES),
         ))
         review_counts = (await connection.execute(select(
             func.count().label("total"),
@@ -403,21 +418,9 @@ async def task_overview(
             "platforms": first.get("target_platforms") or [],
         }
 
-    active_retry_parents = {
-        row["idempotency_key"].removeprefix("retry:")
-        for row in jobs
-        if row["source"] == "retry"
-        and (row["idempotency_key"] or "").startswith("retry:")
-        and row["status"] in ("pending", "running")
-    }
     return {
-        "active_jobs": [job_summary(row) for row in jobs if str(row["status"]) in {"pending", "running"}],
-        "attention_jobs": [
-            job_summary(row) for row in jobs
-            if row["status"] in _RETRYABLE_STATUSES and (
-                row["has_open_failed_items"] if row["has_job_items"] else str(row["job_id"]) not in active_retry_parents
-            )
-        ][:8],
+        "active_jobs": [job_summary(row) for row in jobs if row["status"] in _ACTIVE_JOB_STATUSES],
+        "attention_jobs": [job_summary(row) for row in attention_jobs],
         "recent_jobs": [job_summary(row) for row in jobs[:10]],
         "recent_assets": [
             {

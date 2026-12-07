@@ -42,6 +42,7 @@ export type RecolorVersion = {
   slot_id: string
   version: number
   status: typeof STATUSES[number]
+  previous_version_id: string | null
   trial_version_id: string | null
   file_url: string | null
   error: string | null
@@ -58,6 +59,7 @@ export type RecolorJob = {
   }
   approved_trials: Record<string, string | null>
   versions: RecolorVersion[]
+  delivery_version_ids?: string[]
 }
 export type RecolorTarget = { document_id: string; sku_code: string; color: string; display_title: string | null }
 export type GalleryKind = 'all' | 'generated' | 'recolor'
@@ -65,6 +67,7 @@ export type GalleryItem = {
   id: string; kind: 'generated' | 'recolor'; job_id: string; sku_id: string; output_type: string
   platform: string | null; file_url: string; created_at: string | null
   review_status: 'approved' | 'revise' | 'discard' | null; is_final: boolean; color_name: string | null
+  folder_id: string | null; template_eligible?: boolean
 }
 function galleryItem(value: unknown): GalleryItem {
   const row = record(value)
@@ -73,9 +76,12 @@ function galleryItem(value: unknown): GalleryItem {
     output_type: text(row.output_type), platform: nullableText(row.platform), file_url: photo(row.file_url),
     created_at: nullableText(row.created_at), review_status: row.review_status === null ? null : oneOf(row.review_status, DECISIONS),
     is_final: bool(row.is_final), color_name: nullableText(row.color_name),
+    folder_id: row.folder_id == null ? null : uuid(row.folder_id),
+    template_eligible: typeof row.template_eligible === 'boolean' ? row.template_eligible : undefined,
   }
 }
 type Selection = { color_ids: string[]; slot_ids: string[] }
+type DeliverySelection = Selection & { expected_version_ids: string[] }
 export type Idempotent = <T>(signature: string, operation: (key: string) => Promise<T>) => Promise<T>
 
 function invalid(): never {
@@ -132,6 +138,7 @@ function version(value: unknown): RecolorVersion {
   return {
     id: uuid(row.id), kind: oneOf(row.kind, ['trial', 'image', 'photo']), color_id: text(row.color_id), slot_id: text(row.slot_id),
     version: int(row.version), status: oneOf(row.status, STATUSES), trial_version_id: row.trial_version_id === null ? null : uuid(row.trial_version_id),
+    previous_version_id: row.previous_version_id === null ? null : uuid(row.previous_version_id),
     file_url: row.file_url === null ? null : photo(row.file_url), error: nullableText(row.error),
     review: row.review === null ? null : review(row.review), is_final: bool(row.is_final),
   }
@@ -170,6 +177,7 @@ function job(value: unknown): RecolorJob {
     },
     approved_trials: Object.fromEntries(colors.map(({ id }) => [id, gates[id] === null ? null : uuid(gates[id])])),
     versions: list(row.versions, version),
+    ...(row.delivery_version_ids === undefined ? {} : { delivery_version_ids: list(row.delivery_version_ids, uuid) }),
   }
 }
 
@@ -223,14 +231,14 @@ export const recolorApi = {
     return uuid(record(await api.post<unknown>(ROOT, plan, { headers: headers(key), timeoutMs: 120000 })).id)
   },
   async list(offset: number, signal: AbortSignal): Promise<JobSummary[]> {
-    const data = record(await api.get<unknown>(`${ROOT}?offset=${offset}&limit=${RECOLOR_PAGE_SIZE}`, { signal }))
+    const data = record(await api.get<unknown>(`${ROOT}?offset=${offset}&limit=${RECOLOR_PAGE_SIZE}`, { signal, cache: 'no-store' }))
     return list(data.items, (value) => {
       const row = record(value)
       return { id: uuid(row.id), name: text(row.name), created_at: text(row.created_at) }
     })
   },
   async detail(jobId: string, signal?: AbortSignal) {
-    return job(await api.get<unknown>(path(jobId), { signal }))
+    return job(await api.get<unknown>(path(jobId), { signal, cache: 'no-store' }))
   },
   async trial(jobId: string, colorId: string, key: string) {
     return queued(await api.post<unknown>(`${path(jobId)}/colors/${encodeURIComponent(colorId)}/trial`, {}, { headers: headers(key) }))
@@ -247,7 +255,7 @@ export const recolorApi = {
   async upload(file: File) {
     return photo(record(await api.upload(file)).url)
   },
-  async exportColor(jobId: string, selection: Selection, allowPartial = false) {
+  async exportColor(jobId: string, selection: DeliverySelection, allowPartial = false) {
     const { blob } = await api.download(`${path(jobId)}/export`, { ...selection, allow_partial: allowPartial })
     if (blob.type !== 'application/zip' || !blob.size) return invalid()
     return blob
@@ -261,13 +269,29 @@ export const recolorApi = {
       return { document_id: text(row.document_id), sku_code: text(row.sku_code), color: text(row.color), display_title: nullableText(row.display_title) }
     }) }
   },
-  async importColor(jobId: string, body: { color_id: string; target_product_id: string; slot_ids: string[] }, key: string) {
+  async importColor(jobId: string, body: { color_id: string; target_product_id: string; slot_ids: string[]; expected_version_ids: string[] }, key: string) {
     const data = record(await api.post<unknown>(`${path(jobId)}/library-import`, body, { headers: headers(key) }))
     return { product_id: text(data.product_id), version_ids: list(data.version_ids, uuid), urls: list(data.urls, photo) }
   },
-  async gallery(offset: number, limit: number, query: string, kind: GalleryKind, signal: AbortSignal) {
-    const params = new URLSearchParams({ offset: String(offset), limit: String(limit), q: query, kind })
-    const data = record(await api.get<unknown>(`${GALLERY}?${params}`, { signal }))
+  async gallery(offset: number, limit: number, query: string, kind: GalleryKind, signal: AbortSignal, folder = 'all', jobId?: string) {
+    const params = new URLSearchParams({ offset: String(offset), limit: String(limit), q: query, kind, folder })
+    if (jobId) params.set('job_id', jobId)
+    const data = record(await api.get<unknown>(`${GALLERY}?${params}`, { signal, cache: 'no-store' }))
     return { items: list(data.items, galleryItem), has_more: bool(data.has_more) }
   },
+}
+
+export async function requestRecolorDownload(
+  jobId: string,
+  selection: DeliverySelection,
+  allowPartial: boolean,
+  confirmPartial: (missing?: string) => boolean,
+) {
+  if (allowPartial) return confirmPartial() ? recolorApi.exportColor(jobId, selection, true) : null
+  try {
+    return await recolorApi.exportColor(jobId, selection)
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 409 || error.code !== 'recolor_partial_available') throw error
+    return confirmPartial(error.message) ? recolorApi.exportColor(jobId, selection, true) : null
+  }
 }

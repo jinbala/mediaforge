@@ -409,9 +409,10 @@ async def submit_amazon_run(
 @router.get("/amazon/runs", response_model=list[AmazonResearchRunSummary])
 async def history_amazon_runs(
     before: datetime | None = None,
+    before_id: UUID | None = None,
     principal: tuple[User, Tenant] = Depends(get_current_principal),
 ) -> list[AmazonResearchRunSummary]:
-    return await store.list_runs(_owner(principal), before)
+    return await store.list_runs(_owner(principal), before, before_id)
 
 
 @router.get("/amazon/runs/{run_id}", response_model=AmazonResearchRun)

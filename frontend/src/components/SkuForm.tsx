@@ -26,6 +26,7 @@ import {
   generationPlan,
   generationSlotKey,
   inferMarketFromPlatforms,
+  manualProductImageFields,
   PHOTO_ROLES,
   PLATFORM_OPTIONS,
   platformRuleSummary,
@@ -217,6 +218,13 @@ export function SkuForm({
     }
   }
 
+  function changeImageUrl(url: string) {
+    uploadAttempt.current++
+    setUploading(false)
+    setUploadError(null)
+    onChange((current) => ({ ...current, ...manualProductImageFields(current, url) }))
+  }
+
   return (
     <div className={embedded ? (singleScreen ? 'space-y-2' : 'space-y-3') : 'rounded-lg border border-border p-4'}>
       {!embedded && (
@@ -337,7 +345,7 @@ export function SkuForm({
             </div>
             <div className={`space-y-1.5 ${singleScreen ? 'sm:col-span-2' : ''}`}>
               <Label htmlFor={`image-url-${index}`}>图片 URL（可直接粘贴）</Label>
-              <Input id={`image-url-${index}`} value={sku.product_image_url} onChange={(event) => update({ product_image_url: event.target.value })} placeholder="https://..." />
+              <Input id={`image-url-${index}`} value={sku.product_image_url} onChange={(event) => changeImageUrl(event.target.value)} placeholder="https://..." />
             </div>
           </div>
         </div>

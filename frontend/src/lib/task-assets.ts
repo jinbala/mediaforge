@@ -1,4 +1,4 @@
-import type { Asset } from '@/types/job'
+import type { Asset, JobDetail } from '@/types/job'
 
 export const OUTPUT_TYPE_LABEL: Record<string, string> = {
   main_image: '主图',
@@ -37,4 +37,21 @@ export function resolveTaskAssets(assets: Asset[]) {
     }
   }
   return { results: [...results.values()], attempts }
+}
+
+const SETTLED_SKU_STATUSES = new Set(['done', 'partial_fail', 'failed', 'cancelled'])
+
+export function resolveTaskDetailAssets(job: Pick<JobDetail, 'status' | 'assets' | 'job_items'>) {
+  const active = job.status === 'running' || job.status === 'pending'
+  const itemStatuses = new Map(job.job_items?.map((item) => [item.sku_id, item.status]))
+  const activeFailures: Asset[] = []
+  const resultCandidates = job.assets.filter((asset) => {
+    const status = itemStatuses.get(asset.sku_id)
+    if (active && asset.status === 'failed' && !SETTLED_SKU_STATUSES.has(status ?? '') && !status?.startsWith('repair_')) {
+      activeFailures.push(asset)
+      return false
+    }
+    return true
+  })
+  return { ...resolveTaskAssets(resultCandidates), activeFailures }
 }

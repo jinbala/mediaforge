@@ -13,15 +13,17 @@ from fastapi.encoders import jsonable_encoder
 from loguru import logger
 from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
+from PIL import Image
 from pydantic import BaseModel, Field, field_validator
-from starlette.concurrency import run_in_threadpool
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
+from starlette.concurrency import run_in_threadpool
 
 from mediaforge.config import get_settings
 from mediaforge.db import product_import_store as imports
 from mediaforge.db.engine import get_engine
-from mediaforge.db.product_store import normalize_product_fields
-from mediaforge.db.tables import ProductTable
+from mediaforge.db.product_store import build_product_record, normalize_product_fields
+from mediaforge.db.tables import ProductImportBatchTable, ProductImportRowTable, ProductTable, TenantTable
 from mediaforge.gateway.dependencies import get_tenant_only
 from mediaforge.gateway.middleware.rate_limit import limiter
 from mediaforge.models.amazon_image_reference import amazon_image_url
@@ -88,6 +90,12 @@ class IngestPreviewResponse(BaseModel):
 
 
 _MAX_IMPORT_BYTES = 128 * 1024 * 1024
+_MAX_SINGLE_IMAGE_BYTES = 15 * 1024 * 1024
+_SINGLE_IMAGE_TYPES = {
+    "image/jpeg": ("JPEG", ".jpg"),
+    "image/png": ("PNG", ".png"),
+    "image/webp": ("WEBP", ".webp"),
+}
 
 
 class ProductLinkRequest(BaseModel):
@@ -367,6 +375,81 @@ async def ingest_amazon_products(
     batch_id = uuid4()
     await imports.create_batch(batch_id, tenant.tenant_id, rows)
     return IngestResponse(accepted=len(rows), batch_id=batch_id, message="已接收，正在后台导入选中的图片。")
+
+
+def _read_single_image(content: bytes, content_type: str, limit: int) -> tuple[bytes, str]:
+    if content_type not in _SINGLE_IMAGE_TYPES:
+        raise HTTPException(415, "请选择 JPG、PNG 或 WebP 图片。")
+    if len(content) > limit:
+        raise HTTPException(413, "图片超过上传大小限制。")
+    image_format, extension = _SINGLE_IMAGE_TYPES[content_type]
+    try:
+        with Image.open(io.BytesIO(content), formats=(image_format,)) as photo:
+            if photo.width * photo.height > 20_000_000 or getattr(photo, "n_frames", 1) != 1:
+                raise ValueError("Unsupported image dimensions or frame count")
+            photo.load()
+    except (ValueError, OSError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise HTTPException(422, "无法读取图片，请重新选择 JPG、PNG 或 WebP 图片。") from exc
+    return content, extension
+
+
+@router.post("/ingest/image", response_model=IngestResponse, status_code=202)
+@limiter.limit("5/minute")
+async def ingest_single_image(
+    request: Request,
+    sku: str = Form(...),
+    name: str = Form(...),
+    image: UploadFile = File(...),
+    category: str = Form("服装"),
+    tenant: Tenant = Depends(get_tenant_only),
+) -> IngestResponse:
+    sku, name, category = sku.strip(), name.strip(), category.strip() or "服装"
+    if not 1 <= len(sku) <= 64 or sku in {".", ".."} or any(
+        char in "/\\%?#" or ord(char) < 32 or ord(char) == 127 for char in sku
+    ):
+        raise HTTPException(422, "请输入 1–64 个字符的 SKU，不可包含 /、\\、%、?、# 或控制字符。")
+    if not 1 <= len(name) <= 160 or "\x00" in name:
+        raise HTTPException(422, "请输入 1–160 个字符的商品名称。")
+    if len(category) > 64 or "\x00" in category:
+        raise HTTPException(422, "品类不可超过 64 个字符。")
+
+    limit = min(_MAX_SINGLE_IMAGE_BYTES, get_settings().max_upload_size)
+    try:
+        photo = await run_in_threadpool(
+            _read_single_image, await image.read(limit + 1), image.content_type or "", limit,
+        )
+    finally:
+        await image.close()
+    tenant_id = tenant.tenant_id
+    batch_id = uuid4()
+    row = {"product_id": sku, "category": category, "description": name, "image_path": "cover", "_row_number": 1}
+    product = build_product_record(
+        row, document_id=f"{tenant_id}:{sku}", tenant_id=str(tenant_id),
+        visibility="private", source_type="user_upload", search_text=f"{category} {name}",
+    )
+    products = ProductTable.__table__
+    batches = ProductImportBatchTable.__table__
+    rows = ProductImportRowTable.__table__
+    async with get_engine().begin() as conn:
+        await conn.scalar(select(TenantTable.tenant_id).where(TenantTable.tenant_id == tenant_id).with_for_update())
+        queued = await conn.scalar(select(batches.c.id).join(rows).where(
+            batches.c.tenant_id == tenant_id, rows.c.sku == sku, rows.c.status.in_(("pending", "running")),
+        ).limit(1))
+        if queued is not None:
+            raise HTTPException(409, "此 SKU 正在导入，未覆盖任何商品。请查看导入记录或更换 SKU。")
+        reserved = await conn.scalar(
+            insert(products).values(**product, display_title=name)
+            .on_conflict_do_nothing(index_elements=[products.c.document_id])
+            .returning(products.c.document_id)
+        )
+        if reserved is None:
+            raise HTTPException(409, "企业商品库已存在此 SKU，未覆盖原商品。请更换 SKU。")
+        await _stage_product_rows(batch_id, tenant_id, [row], {"cover": photo})
+        await conn.execute(batches.insert().values(id=batch_id, tenant_id=tenant_id))
+        await conn.execute(rows.insert().values(
+            batch_id=batch_id, sku=sku, row_number=1, inputs=row, stored_images={}, status="pending",
+        ))
+    return IngestResponse(accepted=1, batch_id=batch_id, message="已接收，正在后台导入图片。")
 
 
 async def _embed_and_upsert(

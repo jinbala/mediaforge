@@ -11,12 +11,18 @@ from mediaforge.orchestrator.tasks import _run_async
 
 @celery_app.task(name="mediaforge.orchestrator.recolor_tasks.process_version", ignore_result=True)
 def process_version(version_id: str) -> None:
-    _run_async(generate_version(RecolorStore(get_engine()), UUID(version_id)))
+    async def run():
+        await generate_version(RecolorStore(get_engine()), UUID(version_id))
+
+    _run_async(run())
 
 
 @celery_app.task(name="mediaforge.orchestrator.recolor_tasks.dispatch_queued", ignore_result=True)
 def dispatch_queued() -> int:
-    ids = _run_async(RecolorStore(get_engine()).recover_queue())
+    async def recover():
+        return await RecolorStore(get_engine()).recover_queue()
+
+    ids = _run_async(recover())
     count = 0
     for version_id in ids:
         try:

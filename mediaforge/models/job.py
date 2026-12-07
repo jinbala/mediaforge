@@ -14,6 +14,7 @@ class OutputType(StrEnum):
 
 
 DETAIL_VARIANTS = ("scene", "feature", "closeup")
+GALLERY_TEMPLATE_OUTPUTS = (OutputType.main_image, OutputType.detail_page)
 ProductPhotoRole = Literal["front", "back", "detail"]
 ProductPhotoSelection = ProductPhotoRole | Annotated[list[ProductPhotoRole], Field(min_length=1, max_length=3)]
 
@@ -76,6 +77,9 @@ class SkuInput(BaseModel):
     ref_product_id: str | None = Field(default=None, max_length=512)
     ref_image_url: str | None = Field(default=None, max_length=2048)
     ref_sku_id: str | None = Field(default=None, description="参考 SKU ID，指定后优先用该 SKU 的图片作为风格参考，未指定时自动 RAG 检索")
+    gallery_reference_asset_id: UUID | None = None
+    gallery_reference_direction: str = Field(default="", max_length=500)
+    gallery_hide_model_face: bool = False
 
     @model_validator(mode="after")
     def _validate_reference(self):
@@ -87,6 +91,19 @@ class SkuInput(BaseModel):
             raise ValueError("跳过的图位不在当前生成计划中")
         if not slots - skipped:
             raise ValueError("每个 SKU 至少保留一个生成图位")
+        if self.gallery_reference_asset_id is not None:
+            planned = generation_slots(self.target_platforms, self.output_types, self.skipped_image_slots)
+            if len(planned) != 1 or planned[0][0] not in GALLERY_TEMPLATE_OUTPUTS:
+                raise ValueError("图库模板必须对应单个主图或详情图位")
+            if self.reference_mode != "none" or self.amazon_image_references or any(
+                (self.ref_product_id, self.ref_sku_id, self.ref_image_url)
+            ):
+                raise ValueError("图库模板不能与其他参考图同时使用")
+        else:
+            if self.gallery_hide_model_face:
+                raise ValueError("gallery_hide_model_face requires gallery_reference_asset_id")
+            if self.gallery_reference_direction:
+                raise ValueError("请先选取图库模板再填写调整要求")
         for slot in self.slot_product_photos:
             if slot not in slots:
                 raise ValueError(f"无效的商品图位 {slot}")

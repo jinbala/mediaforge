@@ -1,7 +1,15 @@
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 EntryId = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$")]
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
@@ -111,11 +119,26 @@ class RecolorReview(RecolorInput):
         return self
 
 
-class RecolorExport(RecolorSelection):
+class RecolorDelivery(RecolorInput):
+    expected_version_ids: list[UUID] | None = Field(
+        default=None, max_length=MAX_IMAGES, description="所选图位的定稿版本集合，含空集合"
+    )
+
+    @field_validator("expected_version_ids")
+    @classmethod
+    def normalize_version_ids(cls, value: list[UUID] | None) -> list[UUID] | None:
+        if value is None:
+            return None
+        if len(set(value)) != len(value):
+            raise ValueError("定稿版本标识不得重复")
+        return sorted(value)
+
+
+class RecolorExport(RecolorSelection, RecolorDelivery):
     allow_partial: bool = False
 
 
-class RecolorLibraryImport(RecolorInput):
+class RecolorLibraryImport(RecolorDelivery):
     color_id: EntryId
     target_product_id: Annotated[str, StringConstraints(min_length=1, max_length=160)]
     slot_ids: list[EntryId] = Field(min_length=1, max_length=MAX_SLOTS)

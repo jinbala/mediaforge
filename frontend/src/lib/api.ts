@@ -279,7 +279,7 @@ export type ProductLinkPreview = {
 }
 
 export const api = {
-  get: <T>(path: string, options?: Pick<ApiRequestOptions, 'signal'>) => requestJson<T>(path, { ...options, method: 'GET' }),
+  get: <T>(path: string, options?: Pick<ApiRequestOptions, 'signal' | 'cache'>) => requestJson<T>(path, { ...options, method: 'GET' }),
   getFile: (path: string, signal?: AbortSignal) =>
     request(path, { method: 'GET', signal }, (response) => response.blob()),
   download: (path: string, body: unknown) =>
@@ -291,6 +291,8 @@ export const api = {
     requestJson<T>(path, { method: 'POST', body: JSON.stringify(body), ...options }),
   put: <T>(path: string, body: unknown) =>
     requestJson<T>(path, { method: 'PUT', body: JSON.stringify(body) }),
+  patch: <T>(path: string, body: unknown) =>
+    requestJson<T>(path, { method: 'PATCH', body: JSON.stringify(body) }),
   delete: <T>(path: string, body?: unknown) =>
     requestJson<T>(path, { method: 'DELETE', body: body === undefined ? undefined : JSON.stringify(body) }),
   upload: (file: File) => {
@@ -298,6 +300,8 @@ export const api = {
     formData.append('file', file)
     return requestFormData<{ url: string }>('/v1/upload', formData, 120000)
   },
+  importSingleProduct: (formData: FormData) =>
+    requestFormData<{ accepted: number; batch_id: string }>('/v1/rag/ingest/image', formData, 120000),
   previewProductImport: (catalog: File, signal: AbortSignal) => {
     const formData = new FormData()
     formData.append('file', catalog)

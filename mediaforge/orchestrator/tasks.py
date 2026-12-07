@@ -10,13 +10,14 @@ _task_logger = get_task_logger(__name__)
 
 
 def _run_async(coro):
-    """Run one async SKU pipeline inside a synchronous Celery task."""
+    """Run a synchronous Celery task's async work and close clients on its event loop."""
 
     async def _wrapped():
         try:
             return await coro
         finally:
             from mediaforge.db.engine import close_engine
+            from mediaforge.db.redis_client import close_redis
             from mediaforge.http_clients import close_clients
 
             try:
@@ -27,6 +28,10 @@ def _run_async(coro):
                 await close_clients()
             except Exception:
                 pass
+            try:
+                await close_redis()
+            except Exception:
+                _task_logger.exception("Failed to close worker Redis client")
 
     return asyncio.run(_wrapped())
 

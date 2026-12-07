@@ -9,6 +9,7 @@ from sqlalchemy import (
     DateTime,
     Enum,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     Numeric,
@@ -509,3 +510,88 @@ class RecolorOperationTable(Base):
     key = Column(String(128), primary_key=True)
     request_hash = Column(String(64), nullable=False)
     result = Column(JSON, nullable=False)
+
+
+class StyleUnifyJobTable(Base):
+    __tablename__ = "style_unify_jobs"
+
+    id = Column(UUID(as_uuid=True), primary_key=True)
+    tenant_id = Column(
+        UUID(as_uuid=True), ForeignKey("tenants.tenant_id", ondelete="CASCADE"), nullable=False
+    )
+    created_by = Column(UUID(as_uuid=True), nullable=False)
+    idempotency_key = Column(String(36), nullable=False)
+    request_digest = Column(String(64), nullable=False)
+    snapshot = Column(JSON, nullable=False)
+    state = Column(JSON, nullable=False)
+    active = Column(Boolean, nullable=False)
+    gallery_folder_id = Column(
+        UUID(as_uuid=True), ForeignKey("gallery_folders.id", ondelete="SET NULL", name="fk_style_unify_gallery_folder"),
+        nullable=True,
+    )
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "idempotency_key", name="uq_style_unify_submission"),
+        Index("ix_style_unify_workspace_created", "tenant_id", "created_at"),
+        Index("ix_style_unify_workspace_folder", "tenant_id", "gallery_folder_id", "created_at"),
+        Index("ix_style_unify_active", "active", "created_at", postgresql_where=text("active")),
+    )
+
+
+class GalleryFolderTable(Base):
+    __tablename__ = "gallery_folders"
+
+    id = Column(UUID(as_uuid=True), primary_key=True)
+    tenant_id = Column(
+        UUID(as_uuid=True), ForeignKey("tenants.tenant_id", ondelete="CASCADE"), nullable=False
+    )
+    name = Column(String(80), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "name", name="uq_gallery_folder_name"),
+        UniqueConstraint("tenant_id", "id", name="uq_gallery_folder_workspace_id"),
+    )
+
+
+class GalleryFolderItemTable(Base):
+    __tablename__ = "gallery_folder_items"
+
+    tenant_id = Column(UUID(as_uuid=True), primary_key=True)
+    kind = Column(String(12), primary_key=True)
+    image_id = Column(UUID(as_uuid=True), primary_key=True)
+    folder_id = Column(UUID(as_uuid=True), nullable=False)
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "folder_id"], ["gallery_folders.tenant_id", "gallery_folders.id"],
+            ondelete="CASCADE", name="fk_gallery_item_workspace_folder",
+        ),
+        Index("ix_gallery_folder_items", "tenant_id", "folder_id"),
+    )
+
+
+class GalleryTemplateBatchTable(Base):
+    __tablename__ = "gallery_template_batches"
+
+    tenant_id = Column(
+        UUID(as_uuid=True), ForeignKey("tenants.tenant_id", ondelete="CASCADE"), primary_key=True
+    )
+    created_by = Column(UUID(as_uuid=True), primary_key=True)
+    idempotency_key = Column(UUID(as_uuid=True), primary_key=True)
+    request_digest = Column(String(64), nullable=False)
+    result = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class GalleryTrashItemTable(Base):
+    __tablename__ = "gallery_trash_items"
+
+    tenant_id = Column(
+        UUID(as_uuid=True), ForeignKey("tenants.tenant_id", ondelete="CASCADE"), primary_key=True
+    )
+    kind = Column(String(12), primary_key=True)
+    image_id = Column(UUID(as_uuid=True), primary_key=True)
+    deleted_at = Column(DateTime(timezone=True), nullable=False)

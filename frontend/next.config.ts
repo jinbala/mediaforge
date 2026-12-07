@@ -29,7 +29,7 @@ const nextConfig: NextConfig = {
     const noStore = [
       { key: 'Cache-Control', value: 'no-store, no-cache, must-revalidate' },
     ]
-    return [
+    const pages = [
       '/',
       '/login',
       '/signup',
@@ -42,6 +42,13 @@ const nextConfig: NextConfig = {
       '/research',
       '/settings/:path*',
     ].map((source) => ({ source, headers: noStore }))
+    return [
+      ...pages,
+      ...['/api/v1/recolor/jobs', '/api/v1/recolor/jobs/:jobId'].map((source) => ({
+        source,
+        headers: [{ key: 'Cache-Control', value: 'private, no-store' }],
+      })),
+    ]
   },
 }
 

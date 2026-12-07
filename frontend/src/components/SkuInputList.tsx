@@ -193,6 +193,8 @@ function SkuRow({
   const successN = assets.filter((a) => a.status === 'success').length
   const failedN = assets.filter((a) => a.status === 'failed').length
   const pendingN = assets.filter((a) => a.status !== 'success' && a.status !== 'failed').length
+  const usesModel = generationContext?.presentation_mode === 'model_wear' || sku.presentation_mode === 'model_wear'
+  const hasGalleryFaceSetting = Boolean(sku.gallery_reference_asset_id) && typeof sku.gallery_hide_model_face === 'boolean'
 
   return (
     <div className="rounded-md border bg-card transition-colors hover:bg-accent/30">
@@ -272,11 +274,14 @@ function SkuRow({
               </span>
             )}
           </DetailRow>
-          {(generationContext?.presentation_mode === 'model_wear' || sku.presentation_mode === 'model_wear') && (
-            <>
-              <DetailRow label="模特偏好">{MODEL_PREFERENCE_LABEL[sku.model_preference ?? 'auto']}</DetailRow>
-              <DetailRow label="模特体型">{MODEL_BODY_TYPE_LABEL[sku.model_body_type ?? 'auto']}</DetailRow>
-            </>
+          {(usesModel || hasGalleryFaceSetting) && (
+            <DetailRow label="模特偏好">{MODEL_PREFERENCE_LABEL[sku.model_preference ?? 'auto']}</DetailRow>
+          )}
+          {hasGalleryFaceSetting && (
+            <DetailRow label="不露脸">{sku.gallery_hide_model_face ? '已勾选' : '未勾选'}</DetailRow>
+          )}
+          {usesModel && (
+            <DetailRow label="模特体型">{MODEL_BODY_TYPE_LABEL[sku.model_body_type ?? 'auto']}</DetailRow>
           )}
           {sku.style_hint && <DetailRow label="场景与风格">{sku.style_hint}</DetailRow>}
           {effectiveReference?.imageUrl && (
