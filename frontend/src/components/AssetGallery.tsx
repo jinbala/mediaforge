@@ -1,7 +1,7 @@
 'use client'
 
-import { useState } from 'react'
-import { AlertCircle, Download, ExternalLink, Image as ImageIcon, Video as VideoIcon } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { AlertCircle, Download, ExternalLink, Image as ImageIcon, Loader2, Video as VideoIcon } from 'lucide-react'
 
 import { Card, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
@@ -9,6 +9,8 @@ import { Button } from '@/components/ui/button'
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
   DialogTrigger,
@@ -32,7 +34,27 @@ const STATUS_VARIANT: Record<AssetStatus, 'outline' | 'destructive' | 'secondary
   pending: 'secondary',
 }
 
-export function AssetGallery({ assets, showAttempts = false }: { assets: Asset[]; showAttempts?: boolean }) {
+export function AssetGallery({ assets, showAttempts = false, jobId, canManualApprove = false }: {
+  assets: Asset[]; showAttempts?: boolean; jobId?: string; canManualApprove?: boolean
+}) {
+  const [manualApprovals, setManualApprovals] = useState<Set<string>>(() => new Set())
+  useEffect(() => {
+    if (!jobId || showAttempts) return
+    const controller = new AbortController()
+    void api.get<{ reviews: Array<{ asset_id: string; decision: string }> }>(`/v1/tasks/${jobId}/reviews`, { signal: controller.signal })
+      .then(({ reviews }) => {
+        setManualApprovals(new Set(reviews.filter((review) => review.decision === 'approved').map((review) => review.asset_id)))
+      })
+      .catch(() => {})
+    return () => controller.abort()
+  }, [jobId, showAttempts])
+
+  async function manuallyApprove(asset: Asset) {
+    if (!jobId) return
+    await api.post(`/v1/tasks/${jobId}/reviews/${asset.asset_id}/manual-approve`, {})
+    setManualApprovals((current) => new Set(current).add(asset.asset_id))
+  }
+
   if (assets.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
@@ -44,6 +66,7 @@ export function AssetGallery({ assets, showAttempts = false }: { assets: Asset[]
 
   const successCount = assets.filter((a) => a.status === 'success').length
   const failedCount = assets.filter((a) => a.status === 'failed').length
+  const manualApprovalCount = assets.filter((asset) => asset.status === 'failed' && manualApprovals.has(asset.asset_id)).length
 
   return (
     <div className="space-y-4">
@@ -53,25 +76,33 @@ export function AssetGallery({ assets, showAttempts = false }: { assets: Asset[]
           <span className="text-green-600 dark:text-green-400">{showAttempts ? '成功尝试' : '成功'} {successCount}</span>
         )}
         {failedCount > 0 && (
-          <span className="text-destructive">{showAttempts ? '失败尝试' : '失败'} {failedCount}</span>
+          <span className="text-destructive">{showAttempts ? '失败尝试' : '机器质检失败'} {failedCount}</span>
         )}
+        {manualApprovalCount > 0 && <span className="text-amber-600">人工通过 {manualApprovalCount}</span>}
       </div>
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
         {assets.map((asset) => (
-          <AssetCard key={asset.asset_id} asset={asset} showAttempts={showAttempts} />
+          <AssetCard key={asset.asset_id} asset={asset} showAttempts={showAttempts}
+            manualApproved={manualApprovals.has(asset.asset_id) && asset.status === 'failed'}
+            onManualApprove={canManualApprove && !showAttempts ? () => manuallyApprove(asset) : undefined} />
         ))}
       </div>
     </div>
   )
 }
 
-function AssetCard({ asset, showAttempts }: { asset: Asset; showAttempts: boolean }) {
+function AssetCard({ asset, showAttempts, manualApproved, onManualApprove }: {
+  asset: Asset; showAttempts: boolean; manualApproved: boolean; onManualApprove?: () => Promise<void>
+}) {
   const isVideo = asset.output_type === 'video'
   const url = asset.file_path
   const hasFile = !!url
   const apiPath = url ? assetApiPath(url) : null
   const [downloading, setDownloading] = useState(false)
   const [downloadError, setDownloadError] = useState(false)
+  const [approveOpen, setApproveOpen] = useState(false)
+  const [approving, setApproving] = useState(false)
+  const [approveError, setApproveError] = useState('')
 
   const download = async () => {
     if (!apiPath) return
@@ -132,7 +163,7 @@ function AssetCard({ asset, showAttempts }: { asset: Asset; showAttempts: boolea
         )}
         {asset.status === 'failed' && hasFile && (
           <span className="absolute right-2 top-2 rounded bg-destructive px-2 py-1 text-[11px] font-medium text-destructive-foreground shadow-sm">
-            未通过质检
+            {manualApproved ? '机器未通过 · 人工通过' : '未通过质检'}
           </span>
         )}
       </div>
@@ -141,8 +172,8 @@ function AssetCard({ asset, showAttempts }: { asset: Asset; showAttempts: boolea
           <span className="truncate font-mono text-xs font-medium" title={asset.sku_id}>
             {asset.sku_id}
           </span>
-          <Badge variant={STATUS_VARIANT[asset.status]} className="shrink-0 text-xs">
-            {showAttempts && asset.status === 'failed' ? '尝试失败' : STATUS_LABEL[asset.status]}
+          <Badge variant={manualApproved ? 'secondary' : STATUS_VARIANT[asset.status]} className="shrink-0 text-xs">
+            {manualApproved ? '人工通过' : showAttempts && asset.status === 'failed' ? '尝试失败' : STATUS_LABEL[asset.status]}
           </Badge>
         </div>
         <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
@@ -198,6 +229,35 @@ function AssetCard({ asset, showAttempts }: { asset: Asset; showAttempts: boolea
               </Button>
             )}
           </div>
+        )}
+        {onManualApprove && asset.status === 'failed' && asset.error_msg?.includes('生成图质量检查未通过:') && hasFile && !manualApproved && (
+          <Dialog open={approveOpen} onOpenChange={(open) => { if (!approving) setApproveOpen(open) }}>
+            <Button type="button" size="sm" className="w-full" onClick={() => { setApproveError(''); setApproveOpen(true) }}>
+              人工通过
+            </Button>
+            <DialogContent>
+              <DialogHeader>
+                <DialogTitle>人工通过此素材？</DialogTitle>
+                <DialogDescription>机器质检仍会保留失败记录。确认后，此图将标记为“人工通过”，可进入图库、相似图模板、统一风格及任务交付流程。</DialogDescription>
+              </DialogHeader>
+              {approveError && <p role="alert" className="text-sm text-destructive">{approveError}</p>}
+              <DialogFooter>
+                <Button type="button" variant="outline" disabled={approving} onClick={() => setApproveOpen(false)}>取消</Button>
+                <Button type="button" disabled={approving} onClick={async () => {
+                  setApproving(true)
+                  setApproveError('')
+                  try {
+                    await onManualApprove()
+                    setApproveOpen(false)
+                  } catch (caught) {
+                    setApproveError(caught instanceof Error ? caught.message : '人工通过失败，请重试。')
+                  } finally {
+                    setApproving(false)
+                  }
+                }}>{approving ? <Loader2 className="animate-spin" aria-hidden="true" /> : null}确认人工通过</Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
         )}
         {downloadError && <p role="alert" className="text-xs text-destructive">下载失败，请重试</p>}
       </CardContent>

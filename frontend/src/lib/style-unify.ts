@@ -17,15 +17,17 @@ export function styleTaskDestination(sourceFolder: string, override: string, fol
 
 export type SourceImage = {
   id: string
-  job_id: string
+  kind: 'generated' | 'uploaded'
+  job_id: string | null
   sku_id: string
   file_url: string
   output_type: string
+  original_name?: string
   platform: string | null
   created_at: string | null
 }
 
-type Reference = { kind: 'gallery'; image: SourceImage } | { kind: 'upload'; url: string }
+type Reference = { kind: 'gallery'; image: SourceImage } | { kind: 'upload'; url: string; originalName?: string }
 export type StyleDraft = {
   reference: Reference | null
   targets: SourceImage[]
@@ -90,8 +92,12 @@ export type StyleJob = {
   items: StyleItem[]
 }
 
+function isUploaded(image: SourceImage) {
+  return image.kind === 'uploaded'
+}
+
 export function getDraftSku(draft: StyleDraft) {
-  return draft.targets[0]?.sku_id ?? (draft.reference?.kind === 'gallery' ? draft.reference.image.sku_id : '')
+  return draft.targets[0]?.sku_id ?? (draft.reference?.kind === 'gallery' && !isUploaded(draft.reference.image) ? draft.reference.image.sku_id : '')
 }
 
 export function referenceUrl(reference: Reference) {
@@ -104,8 +110,8 @@ export function isReferenceImage(image: SourceImage, reference: StyleDraft['refe
 }
 
 export function countSourceJobs(draft: StyleDraft) {
-  const jobs = new Set(draft.targets.map(({ job_id }) => job_id))
-  if (draft.reference?.kind === 'gallery') jobs.add(draft.reference.image.job_id)
+  const jobs = new Set(draft.targets.flatMap(({ job_id }) => job_id ? [job_id] : []))
+  if (draft.reference?.kind === 'gallery' && !isUploaded(draft.reference.image) && draft.reference.image.job_id) jobs.add(draft.reference.image.job_id)
   return jobs.size
 }
 
@@ -117,6 +123,7 @@ function updateSelection(draft: StyleDraft, targets: SourceImage[], reference = 
 }
 
 export function toggleStyleTarget(draft: StyleDraft, image: SourceImage): StyleDraft {
+  if (isUploaded(image)) return draft
   if (draft.targets.some(({ id }) => id === image.id)) {
     return updateSelection(draft, draft.targets.filter(({ id }) => id !== image.id))
   }
@@ -127,7 +134,7 @@ export function toggleStyleTarget(draft: StyleDraft, image: SourceImage): StyleD
 
 export function setStyleReference(draft: StyleDraft, reference: StyleDraft['reference']): StyleDraft {
   const sku = getDraftSku(draft)
-  if (reference?.kind === 'gallery' && sku && reference.image.sku_id !== sku) return draft
+  if (reference?.kind === 'gallery' && !isUploaded(reference.image) && sku && reference.image.sku_id !== sku) return draft
   return updateSelection(draft, draft.targets.filter((image) => !isReferenceImage(image, reference)), reference)
 }
 
@@ -136,7 +143,7 @@ export function buildStyleRequest(draft: StyleDraft, folderId?: string | null): 
   const sku = getDraftSku(draft)
   const crossTask = countSourceJobs(draft) > 1
   if (!reference || !sku || !targets.some(({ id }) => id === trialId) || (crossTask && !draft.confirmed)) return null
-  if (reference.kind === 'gallery' && reference.image.sku_id !== sku) return null
+  if (reference.kind === 'gallery' && (isUploaded(reference.image) || reference.image.sku_id !== sku)) return null
   if (targets.some((image) => image.sku_id !== sku || isReferenceImage(image, reference))) return null
   if (new Set(targets.map(({ id }) => id)).size !== targets.length) return null
 

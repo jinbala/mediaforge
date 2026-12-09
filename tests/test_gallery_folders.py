@@ -46,6 +46,24 @@ async def _list_images(client, **params):
     return response.json()
 
 
+@pytest.mark.asyncio
+async def test_manual_approved_failed_asset_is_listed_and_marked_in_gallery(client, db_engine):
+    async with db_engine.begin() as conn:
+        await conn.execute(tables.AssetTable.__table__.update().where(
+            tables.AssetTable.__table__.c.asset_id == FAILED_ASSET,
+        ).values(platform="temu"))
+        await conn.execute(tables.AssetReviewTable.__table__.insert().values(
+            asset_id=FAILED_ASSET, decision="approved", reasons=[],
+            note="人工通过机器质检失败素材", final=True, reviewer_id=uuid4(), updated_at=CREATED_AT,
+        ))
+
+    page = await _list_images(client, kind="generated")
+    item, = [row for row in page["items"] if row["id"] == str(FAILED_ASSET)]
+    assert item["manual_approved"] is True
+    assert item["review_status"] == "approved" and item["is_final"] is True
+    assert item["template_eligible"] is True
+
+
 @pytest_asyncio.fixture
 async def client(db_engine):
     job_id, demo_job_id, foreign_job_id, recolor_job_id = (uuid4() for _ in range(4))

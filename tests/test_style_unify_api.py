@@ -9,7 +9,10 @@ from sqlalchemy import insert
 from mediaforge.db import style_unify_store
 from mediaforge.db.recolor_store import request_hash
 from mediaforge.db.style_unify_store import StyleUnifyStore
-from mediaforge.db.tables import AssetTable, GalleryFolderTable, JobTable, now_utc
+from mediaforge.db.tables import (
+    AssetReviewTable, AssetTable, GalleryFolderTable, GalleryTrashItemTable, GalleryUploadTable,
+    JobTable, now_utc,
+)
 from mediaforge.gateway import dependencies
 from mediaforge.gateway.routers import style_unify
 from mediaforge.models.tenant import Tenant, TenantPlan
@@ -37,10 +40,21 @@ async def test_style_api_validates_sources_and_runs_only_after_trial(db_engine, 
         for asset_id, job_id in ((ref, job_a), (trial, job_a), (remaining, job_b)):
             await conn.execute(insert(AssetTable.__table__).values(
                 asset_id=asset_id, tenant_id=tenant.tenant_id, job_id=job_id,
-                status="success", sku_id="540", output_type="main_image", platform="temu",
+                status="failed" if asset_id == remaining else "success",
+                sku_id="540", output_type="main_image", platform="temu",
                 model_used="test-model",
                 file_path=f"/api/v1/files/assets/{tenant.tenant_id}/{job_id}/{asset_id}.png",
             ))
+        await conn.execute(insert(AssetReviewTable.__table__).values(
+            asset_id=remaining, decision="approved", reasons=[],
+            note="人工通过机器质检失败素材", final=True, reviewer_id=user.user_id, updated_at=now_utc(),
+        ))
+        uploaded_reference = uuid4()
+        uploaded_key = f"gallery/uploads/{tenant.tenant_id}/{uuid4()}.png"
+        await conn.execute(insert(GalleryUploadTable.__table__).values(
+            id=uploaded_reference, tenant_id=tenant.tenant_id, object_key=uploaded_key,
+            original_name="style-reference.png", created_at=now_utc(),
+        ))
 
     storage = SimpleNamespace(public_base_url="/api/v1/files")
     monkeypatch.setattr(style_unify, "get_storage", lambda: storage)
@@ -71,6 +85,22 @@ async def test_style_api_validates_sources_and_runs_only_after_trial(db_engine, 
         response = await client.post(prefix, json=request, headers=headers)
         assert response.status_code == 201, response.text
         job = response.json()
+        uploaded_reference_url = f"/api/v1/files/{uploaded_key}"
+        uploaded_request = {**request, "reference_upload_url": uploaded_reference_url}
+        del uploaded_request["reference_asset_id"]
+        uploaded_response = await client.post(
+            prefix, json=uploaded_request, headers={"Idempotency-Key": str(uuid4())},
+        )
+        assert uploaded_response.status_code == 201, uploaded_response.text
+        async with db_engine.begin() as conn:
+            await conn.execute(insert(GalleryTrashItemTable.__table__).values(
+                tenant_id=tenant.tenant_id, kind="uploaded", image_id=uploaded_reference,
+                deleted_at=now_utc(),
+            ))
+        trashed_reference = await client.post(
+            prefix, json=uploaded_request, headers={"Idempotency-Key": str(uuid4())},
+        )
+        assert trashed_reference.status_code == 422
         job_path = f"{prefix}/{job['id']}"
         job_id = (await store.recover_queue())[0][0]
         assert job["id"] == str(job_id)

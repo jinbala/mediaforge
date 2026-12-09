@@ -22,12 +22,12 @@ from fastapi import Depends, HTTPException  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from kombu.exceptions import OperationalError  # noqa: E402
 from PIL import Image  # noqa: E402
-from sqlalchemy import update  # noqa: E402
+from sqlalchemy import select, update  # noqa: E402
 from sqlalchemy.ext.asyncio import create_async_engine  # noqa: E402
 
 from mediaforge.db import AssetStatus  # noqa: E402
 from mediaforge.db.job_store import JobStore  # noqa: E402
-from mediaforge.db.tables import Base, JobItemTable, JobTable  # noqa: E402
+from mediaforge.db.tables import AuditLogTable, Base, JobItemTable, JobTable  # noqa: E402
 from mediaforge.gateway.dependencies import (  # noqa: E402
     get_job_store,
     get_current_principal,
@@ -446,6 +446,52 @@ async def test_review_sample_and_delivery_roles(client, monkeypatch):
         manifest = json.loads(archive.read("manifest.json"))
         assert [row["asset_id"] for row in manifest["files"]] == [correct]
     assert client.get(f"{route}/reviews").json()["exports"][0]["user_id"] == str(reviewer.user_id)
+
+
+@pytest.mark.asyncio
+async def test_manual_approval_accepts_failed_file_and_audits_reviewer(client):
+    store = client.store
+    payload = _make_payload()
+    job_id = await store.create_job(str(TENANT_ID), payload)
+    asset_id = await store.add_asset(
+        job_id=job_id, tenant_id=str(TENANT_ID), sku_id=payload.skus[0].sku_id,
+        output_type="main_image", platform="amazon", model_used="test",
+        status=AssetStatus.failed, file_path="/qc-failed.png", error_msg="生成图质量检查未通过: {\"product_consistency\":30}",
+    )
+    non_qc_id = await store.add_asset(
+        job_id=job_id, tenant_id=str(TENANT_ID), sku_id=payload.skus[0].sku_id,
+        output_type="main_image", platform="temu", model_used="test",
+        status=AssetStatus.failed, file_path="/provider-failed.png", error_msg="provider error",
+    )
+    route = f"/api/v1/tasks/{job_id}/reviews/{asset_id}/manual-approve"
+    non_qc_route = f"/api/v1/tasks/{job_id}/reviews/{non_qc_id}/manual-approve"
+
+    assert client.post(route).status_code == 403
+    reviewer = User(
+        user_id=uuid4(), tenant_id=TENANT_ID, email="reviewer@example.test", role="reviewer",
+    )
+    tenant = Tenant(tenant_id=TENANT_ID, name="Test Pro", api_key_hash="", plan=TenantPlan.pro)
+    app.dependency_overrides[get_current_principal] = lambda: (reviewer, tenant)
+    assert client.post(non_qc_route).status_code == 409
+    assert client.put(
+        f"/api/v1/tasks/{job_id}/reviews/{asset_id}",
+        json={"decision": "approved", "final": True},
+    ).status_code == 409
+
+    approved = client.post(route)
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["manual_approved"] is True
+    assert approved.json()["decision"] == "approved" and approved.json()["final"] is True
+    review = client.get(f"/api/v1/tasks/{job_id}/reviews").json()["reviews"][0]
+    assert (review["decision"], review["final"], review["note"], review["reviewer_id"]) == (
+        "approved", True, "人工通过机器质检失败素材", str(reviewer.user_id),
+    )
+    async with store.engine.connect() as conn:
+        action = await conn.scalar(select(AuditLogTable.__table__.c.action).where(
+            AuditLogTable.__table__.c.action == "asset_manual_approval",
+        ))
+    assert action == "asset_manual_approval"
+    assert client.get(f"/api/v1/tasks/{job_id}").json()["assets"][0]["status"] == "failed"
 
 
 @pytest.mark.asyncio

@@ -1,9 +1,10 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
-import { Check, Download, ImageIcon, RefreshCw, Search } from 'lucide-react'
+import { Check, Download, ImageIcon, RefreshCw, Search, UploadCloud } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { api } from '@/lib/api'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { RecolorWorkflow } from '@/components/RecolorWorkflow'
 import { galleryApi, galleryItemKey, GALLERY_MOVE_LIMIT, GALLERY_TRASH_FOLDER, type GalleryFolder } from '@/lib/gallery-api'
@@ -11,13 +12,19 @@ import { RECOLOR_MAX_SLOTS, recolorError, type GalleryItem, type GalleryKind } f
 import { FolderActionDialog, type FolderAction, type FolderChange } from './folder-action-dialog'
 import { TemplateBatchAction } from './template-batch-action'
 import { TrashActionDialog, type TrashAction } from './trash-action-dialog'
+import { FolderImportDialog } from './folder-import-dialog'
 
 const PAGE_SIZE = 24
 const FOLDER_VIEW_KEY = 'mediaforge.gallery.folder'
-const kinds: [GalleryKind, string][] = [['all', '全部图片'], ['generated', '普通生成'], ['recolor', '复色图片']]
+const kinds: [GalleryKind, string][] = [['all', '全部图片'], ['generated', '普通生成'], ['recolor', '复色图片'], ['uploaded', '本地导入']]
 const reviewLabels = { approved: '已通过', revise: '已退回', discard: '已弃用' }
 type View = { folder: string | null; kind: GalleryKind; search: string; offset: number; jobId?: string }
 type Listing = { key: string; offset: number; items: GalleryItem[]; hasMore: boolean; error: string }
+
+type RecolorSourceImage = GalleryItem & { kind: 'generated'; job_id: string }
+function isRecolorSource(image: GalleryItem): image is RecolorSourceImage {
+  return image.kind === 'generated' && image.job_id !== null
+}
 
 function readFolderView() {
   try { return window.localStorage.getItem(FOLDER_VIEW_KEY) } catch { return null }
@@ -38,6 +45,7 @@ export default function GalleryPage() {
   const [folderAction, setFolderAction] = useState<FolderAction>()
   const [trashAction, setTrashAction] = useState<TrashAction>()
   const [folderNotice, setFolderNotice] = useState('')
+  const [folderImportOpen, setFolderImportOpen] = useState(false)
   const [batchSelection, setBatchSelection] = useState<GalleryItem[]>([])
   const [trashSelection, setTrashSelection] = useState<GalleryItem[]>([])
   const [trashedTemplateIds, setTrashedTemplateIds] = useState<Set<string>>(() => new Set())
@@ -108,6 +116,11 @@ export default function GalleryPage() {
   function refreshImages() {
     setView((current) => ({ ...current, offset: 0 }))
     setRevision((current) => current + 1)
+  }
+
+  async function uploadFolderImage(file: File, folderName: string) {
+    const uploaded = await api.uploadGalleryImage(file, folderName)
+    navigateFolder(uploaded.folder_id)
   }
 
   function viewRecolorJob(id: string) {
@@ -195,8 +208,8 @@ export default function GalleryPage() {
 
   return <main className="mx-auto max-w-[1480px] space-y-5">
     <header className="flex flex-col gap-3 border-b pb-4 sm:flex-row sm:items-end sm:justify-between">
-      <div><p className="text-xs font-semibold uppercase tracking-[0.22em] text-primary">Image gallery</p><h1 className="mt-1 text-2xl font-semibold tracking-tight">图库</h1><p className="mt-1 text-sm text-muted-foreground">{inTrash ? '在回收站中查看和还原已移除的图片。原图文件和关联任务仍保留。' : '查看和归档历史图片；可用支持的普通生成图批量生成相似图，或选取同一 SKU 的图片作为复色底图。'}</p></div>
-      <div className="flex flex-wrap items-center gap-2">{!inTrash && <RecolorWorkflow onImported={() => {}} onViewGallery={viewRecolorJob} />}<Button variant="outline" onClick={() => { refreshImages(); setFolderRevision((current) => current + 1) }}><RefreshCw className="mr-2 h-4 w-4" />刷新</Button></div>
+      <div><p className="text-xs font-semibold uppercase tracking-[0.22em] text-primary">Image gallery</p><h1 className="mt-1 text-2xl font-semibold tracking-tight">图库</h1><p className="mt-1 text-sm text-muted-foreground">{inTrash ? '在回收站中查看和还原已移除的图片。原图文件和关联任务仍保留。' : '查看、归档生成图、复色图和导入图片；本地图片只作为风格参考，不作为商品底图或复色底图。'}</p></div>
+      <div className="flex flex-wrap items-center gap-2">{!inTrash && <><RecolorWorkflow onImported={() => {}} onViewGallery={viewRecolorJob} /><Button variant="outline" onClick={() => setFolderImportOpen(true)}><UploadCloud className="mr-2 h-4 w-4" />导入文件夹</Button></>}<Button variant="outline" onClick={() => { refreshImages(); setFolderRevision((current) => current + 1) }}><RefreshCw className="mr-2 h-4 w-4" />刷新</Button></div>
     </header>
     <section className="space-y-3 rounded-lg border p-3" aria-labelledby="gallery-folder-navigation">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -253,7 +266,7 @@ export default function GalleryPage() {
             复用批量选择{reusableRecolorSelection ? `（${batchSelection.length} 张）` : ''}
           </Button>
           <Button size="sm" variant="ghost" disabled={!recolorSelection.length} onClick={() => setRecolorSelection([])}>清空复色选择</Button>
-          <RecolorWorkflow key={recolorSelection.map((asset) => asset.id).join(',')} source={{ sku: recolorSku ?? '', assets: recolorSelection }} onImported={() => {}} onViewGallery={viewRecolorJob} />
+          <RecolorWorkflow key={recolorSelection.map((asset) => asset.id).join(',')} source={{ sku: recolorSku ?? '', assets: recolorSelection.filter(isRecolorSource) }} onImported={() => {}} onViewGallery={viewRecolorJob} />
         </div>
       </div>
       {recolorSelection.length > 0 && <ul className="flex flex-wrap gap-2" aria-label="已选复色底图">
@@ -275,9 +288,9 @@ export default function GalleryPage() {
         const selectionBlock = isSource ? undefined : recolorSku !== undefined && recolorSku !== item.sku_id
           ? '仅可选择同一 SKU' : recolorSelection.length >= RECOLOR_MAX_SLOTS ? '已达选图上限' : undefined
         return <article key={galleryItemKey(item)} className={`min-w-0 overflow-hidden rounded-lg border bg-card ${isSource ? 'border-primary ring-2 ring-primary' : ''}`}>
-        <button type="button" className="block aspect-square w-full bg-muted focus-visible:outline focus-visible:outline-primary" onClick={() => setSelected(item)} aria-label={`查看图片，SKU ${item.sku_id}`}><img src={item.file_url} alt={`${item.kind === 'generated' ? '生成图' : '复色图'} · ${item.output_type}`} loading="lazy" className="h-full w-full object-contain" /></button>
-        <div className="space-y-2 p-3"><div className="flex flex-wrap gap-1"><span className="rounded border px-1.5 py-0.5 text-xs">{item.kind === 'generated' ? '普通生成' : '复色'}</span>{item.review_status && <span className="rounded border px-1.5 py-0.5 text-xs">{reviewLabels[item.review_status]}</span>}{item.is_final && <span className="rounded border px-1.5 py-0.5 text-xs">定稿</span>}</div>
-          <p className="truncate text-sm font-medium" title={item.sku_id}>SKU：{item.sku_id}</p>{item.color_name && <p className="truncate text-xs font-medium" title={item.color_name}>{item.color_name}</p>}<p className="truncate text-xs text-muted-foreground" title={item.output_type}>{item.output_type}{item.platform ? ` · ${item.platform}` : ''}</p><p className="text-xs text-muted-foreground">{date(item.created_at)}</p>
+        <button type="button" className="block aspect-square w-full bg-muted focus-visible:outline focus-visible:outline-primary" onClick={() => setSelected(item)} aria-label={`查看图片，${item.original_name ?? item.sku_id}`}><img src={item.file_url} alt={`${item.kind === 'generated' ? '生成图' : item.kind === 'uploaded' ? '导入图片' : '复色图'} · ${item.output_type}`} loading="lazy" className="h-full w-full object-contain" /></button>
+        <div className="space-y-2 p-3"><div className="flex flex-wrap gap-1"><span className="rounded border px-1.5 py-0.5 text-xs">{item.kind === 'generated' ? '普通生成' : item.kind === 'uploaded' ? '本地导入' : '复色'}</span>{item.manual_approved ? <span className="rounded border border-amber-500/50 px-1.5 py-0.5 text-xs text-amber-600">人工通过</span> : item.review_status && <span className="rounded border px-1.5 py-0.5 text-xs">{reviewLabels[item.review_status]}</span>}{item.is_final && <span className="rounded border px-1.5 py-0.5 text-xs">定稿</span>}</div>
+          <p className="truncate text-sm font-medium" title={item.original_name ?? item.sku_id}>{item.kind === 'uploaded' ? item.original_name ?? item.sku_id : `SKU：${item.sku_id}`}</p>{item.color_name && <p className="truncate text-xs font-medium" title={item.color_name}>{item.color_name}</p>}<p className="truncate text-xs text-muted-foreground" title={item.output_type}>{item.output_type}{item.platform ? ` · ${item.platform}` : ''}</p><p className="text-xs text-muted-foreground">{date(item.created_at)}</p>
           <p className="truncate text-xs text-muted-foreground" title={folderLabel}>{inTrash ? '原文件夹' : '文件夹'}：{folderLabel}</p>
           <button type="button" className={`flex min-h-11 w-full items-center gap-3 rounded-md border px-3 py-2 text-left text-sm transition-colors hover:bg-accent focus-visible:outline focus-visible:outline-primary ${batchSelected ? 'border-primary bg-primary/10' : ''}`}
             disabled={!batchSelected && activeSelection.length >= GALLERY_MOVE_LIMIT} aria-pressed={batchSelected} onClick={() => toggleBatchAsset(item)}>
@@ -298,8 +311,13 @@ export default function GalleryPage() {
       })}
     </div>
     {matching?.hasMore && <div className="flex justify-center"><Button variant="outline" disabled={loading} onClick={() => setView((current) => ({ ...current, offset: current.offset + PAGE_SIZE }))}>{loading ? '加载中…' : '加载更多历史图片'}</Button></div>}
+    {!inTrash && folderImportOpen && <FolderImportDialog onUpload={uploadFolderImage} onClose={() => {
+      setFolderImportOpen(false)
+      setFolderRevision((current) => current + 1)
+      refreshImages()
+    }} />}
     {!inTrash && folderAction && <FolderActionDialog action={folderAction} folders={folderData.folders} onClose={() => setFolderAction(undefined)} onChange={changeFolder} />}
     {trashAction && <TrashActionDialog action={trashAction} onClose={() => setTrashAction(undefined)} onChange={changeTrash} />}
-    <Dialog open={Boolean(selected)} onOpenChange={(open) => { if (!open) setSelected(undefined) }}><DialogContent className="max-w-3xl"><DialogHeader><DialogTitle>图库图片</DialogTitle><DialogDescription>任务 {selected?.job_id} · SKU {selected?.sku_id} · {selected?.output_type}</DialogDescription></DialogHeader>{selected && <div className="space-y-3"><img src={selected.file_url} alt={selected.output_type} className="mx-auto max-h-[65dvh] w-full object-contain" /><div className="flex justify-end"><a className="inline-flex h-9 items-center rounded-md border px-3 text-sm" href={selected.file_url} target="_blank" rel="noreferrer" download><Download className="mr-2 h-4 w-4" />下载原图</a></div></div>}</DialogContent></Dialog>
+    <Dialog open={Boolean(selected)} onOpenChange={(open) => { if (!open) setSelected(undefined) }}><DialogContent className="max-w-3xl"><DialogHeader><DialogTitle>图库图片</DialogTitle><DialogDescription>{selected?.kind === 'uploaded' ? `本地导入 · ${selected.original_name ?? selected.sku_id}` : `任务 ${selected?.job_id ?? '—'} · SKU ${selected?.sku_id ?? '—'} · ${selected?.output_type ?? ''}`}</DialogDescription></DialogHeader>{selected && <div className="space-y-3"><img src={selected.file_url} alt={selected.output_type} className="mx-auto max-h-[65dvh] w-full object-contain" /><div className="flex justify-end"><a className="inline-flex h-9 items-center rounded-md border px-3 text-sm" href={selected.file_url} target="_blank" rel="noreferrer" download><Download className="mr-2 h-4 w-4" />下载原图</a></div></div>}</DialogContent></Dialog>
   </main>
 }

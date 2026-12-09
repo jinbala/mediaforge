@@ -1,3 +1,4 @@
+import re
 from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Literal
@@ -8,6 +9,7 @@ from pydantic import BaseModel, Field, StringConstraints, field_serializer
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 
+from mediaforge.config import get_settings
 from mediaforge.db.engine import get_engine
 from mediaforge.db.product_catalog import find_visible_products, product_scope as _product_scope
 from mediaforge.db.redis_client import get_redis
@@ -98,6 +100,15 @@ class ProductNoteUpdate(BaseModel):
     product_note: Annotated[
         str, StringConstraints(strip_whitespace=True, max_length=500, pattern=r"^[^\x00]*$")
     ] | None
+
+
+class ProductPhotoUpdate(BaseModel):
+    document_id: str = Field(min_length=1, max_length=160, pattern=r"^[^\x00]*[^\s\x00][^\x00]*$")
+    url: str = Field(min_length=1, max_length=2048)
+
+
+class ProductPhotosResponse(BaseModel):
+    gallery_image_urls: list[str]
 
 
 @router.get("/lookup", response_model=ProductResponse)
@@ -286,6 +297,49 @@ async def update_product_note(
         if updated_id is None:
             raise HTTPException(404, "找不到可修改备注的企业商品。")
     return ProductNoteResponse(product_note=product_note)
+
+
+@router.put("/photos", response_model=ProductPhotosResponse)
+async def add_product_photo(
+    payload: ProductPhotoUpdate,
+    tenant: Tenant = Depends(get_tenant_only),
+) -> ProductPhotosResponse:
+    settings = get_settings()
+    public_base = settings.minio_public_base_url.rstrip("/") or "/api/v1/files"
+    upload_prefix = f"{public_base}/uploads/{tenant.tenant_id}/"
+    filename = payload.url.removeprefix(upload_prefix)
+    is_valid_upload = payload.url.startswith(upload_prefix) and re.fullmatch(
+        r"[0-9a-f]{32}\.(?:jpg|png|webp)", filename
+    )
+    if not is_valid_upload:
+        raise HTTPException(422, "只能添加当前工作区刚上传的图片。")
+
+    table = ProductTable.__table__
+    async with get_engine().begin() as connection:
+        row = (
+            await connection.execute(
+                select(table.c.gallery_image_urls)
+                .where(
+                    table.c.document_id == payload.document_id,
+                    _product_scope("private", tenant.tenant_id),
+                )
+                .with_for_update()
+            )
+        ).first()
+        if row is None:
+            raise HTTPException(404, "找不到可修改相册的企业商品。")
+        gallery = list(row.gallery_image_urls or [])
+        if payload.url not in gallery:
+            gallery.append(payload.url)
+            await connection.execute(
+                table.update()
+                .where(
+                    table.c.document_id == payload.document_id,
+                    _product_scope("private", tenant.tenant_id),
+                )
+                .values(gallery_image_urls=gallery, updated_at=func.now())
+            )
+    return ProductPhotosResponse(gallery_image_urls=gallery)
 
 
 @router.put("/visibility/{document_id:path}", status_code=204)

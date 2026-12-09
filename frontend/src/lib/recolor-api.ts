@@ -62,22 +62,23 @@ export type RecolorJob = {
   delivery_version_ids?: string[]
 }
 export type RecolorTarget = { document_id: string; sku_code: string; color: string; display_title: string | null }
-export type GalleryKind = 'all' | 'generated' | 'recolor'
+export type GalleryKind = 'all' | 'generated' | 'recolor' | 'uploaded'
 export type GalleryItem = {
-  id: string; kind: 'generated' | 'recolor'; job_id: string; sku_id: string; output_type: string
-  platform: string | null; file_url: string; created_at: string | null
+  id: string; kind: 'generated' | 'recolor' | 'uploaded'; job_id: string | null; sku_id: string; output_type: string
+  platform: string | null; file_url: string; created_at: string | null; original_name?: string | null
   review_status: 'approved' | 'revise' | 'discard' | null; is_final: boolean; color_name: string | null
-  folder_id: string | null; template_eligible?: boolean
+  folder_id: string | null; template_eligible?: boolean; manual_approved?: boolean
 }
 function galleryItem(value: unknown): GalleryItem {
   const row = record(value)
   return {
-    id: uuid(row.id), kind: oneOf(row.kind, ['generated', 'recolor']), job_id: uuid(row.job_id), sku_id: text(row.sku_id),
+    id: uuid(row.id), kind: oneOf(row.kind, ['generated', 'recolor', 'uploaded']), job_id: row.job_id === null ? null : uuid(row.job_id), sku_id: text(row.sku_id),
     output_type: text(row.output_type), platform: nullableText(row.platform), file_url: photo(row.file_url),
-    created_at: nullableText(row.created_at), review_status: row.review_status === null ? null : oneOf(row.review_status, DECISIONS),
+    created_at: nullableText(row.created_at), original_name: row.original_name == null ? null : text(row.original_name), review_status: row.review_status === null ? null : oneOf(row.review_status, DECISIONS),
     is_final: bool(row.is_final), color_name: nullableText(row.color_name),
     folder_id: row.folder_id == null ? null : uuid(row.folder_id),
     template_eligible: typeof row.template_eligible === 'boolean' ? row.template_eligible : undefined,
+    manual_approved: typeof row.manual_approved === 'boolean' ? row.manual_approved : false,
   }
 }
 type Selection = { color_ids: string[]; slot_ids: string[] }

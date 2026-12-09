@@ -12,7 +12,7 @@ from aiohttp import ClientError as HttpClientError
 from botocore.exceptions import BotoCoreError, ClientError
 from PIL import Image
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -22,6 +22,7 @@ from mediaforge.config import get_settings
 from mediaforge.db.gallery_trash import is_trashed
 from mediaforge.db.job_store import IdempotencyConflict
 from mediaforge.db.tables import (
+    AssetReviewTable,
     AssetStatus,
     AssetTable,
     GalleryTemplateBatchTable,
@@ -51,6 +52,7 @@ PRODUCT_STORAGE_UNAVAILABLE = "暂时无法验证商品图，请稍后重试"
 
 _batches = GalleryTemplateBatchTable.__table__
 _assets = AssetTable.__table__
+_reviews = AssetReviewTable.__table__
 _jobs = JobTable.__table__
 _job_items = JobItemTable.__table__
 
@@ -152,13 +154,20 @@ async def _source_assets(connection: AsyncConnection, tenant_id: UUID, asset_ids
             _assets.c.asset_id, _assets.c.sku_id, _assets.c.output_type, _assets.c.platform,
             _jobs.c.input_data,
         )
-        .select_from(_assets.join(_jobs, _assets.c.job_id == _jobs.c.job_id))
+        .select_from(
+            _assets.join(_jobs, _assets.c.job_id == _jobs.c.job_id).outerjoin(
+                _reviews, _reviews.c.asset_id == _assets.c.asset_id
+            )
+        )
         .where(
             _assets.c.asset_id.in_(asset_ids),
             _assets.c.tenant_id == tenant_id,
             _jobs.c.tenant_id == tenant_id,
             _jobs.c.source != "demo",
-            _assets.c.status == AssetStatus.success,
+            or_(
+                _assets.c.status == AssetStatus.success,
+                and_(_assets.c.status == AssetStatus.failed, _reviews.c.decision == "approved"),
+            ),
             _assets.c.file_path.is_not(None),
             _assets.c.file_path != "",
             ~is_trashed(tenant_id, "generated", _assets.c.asset_id),

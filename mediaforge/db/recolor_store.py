@@ -4,13 +4,14 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from uuid import UUID, uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from mediaforge.db.gallery_trash import is_trashed
 from mediaforge.db.product_catalog import product_scope
 from mediaforge.db.tables import (
+    AssetReviewTable,
     AssetStatus,
     AssetTable,
     AuditLogTable,
@@ -299,18 +300,26 @@ class RecolorStore:
             raise RecolorError(404, "找不到可访问的来源商品")
         return row
 
-    async def source_assets(self, tenant_id, asset_ids, *, source_job_id=None):
+    async def source_assets(self, tenant_id, asset_ids, *, source_job_id=None, allow_manual_approved=True):
         if len(set(asset_ids)) != len(asset_ids):
             raise RecolorError(422, "来源底图不得重复")
+        reviews = AssetReviewTable.__table__
+        status_condition = assets.c.status == AssetStatus.success
+        if allow_manual_approved:
+            status_condition = or_(
+                status_condition,
+                and_(assets.c.status == AssetStatus.failed, reviews.c.decision == "approved"),
+            )
         query = (
             select(assets)
             .join(source_jobs, source_jobs.c.job_id == assets.c.job_id)
+            .outerjoin(reviews, reviews.c.asset_id == assets.c.asset_id)
             .where(
                 assets.c.asset_id.in_(asset_ids),
                 assets.c.tenant_id == tenant_id,
                 source_jobs.c.tenant_id == tenant_id,
                 source_jobs.c.source != "demo",
-                assets.c.status == AssetStatus.success,
+                status_condition,
                 assets.c.output_type.in_([kind.value for kind in OutputType]),
                 assets.c.file_path.is_not(None),
                 ~is_trashed(tenant_id, "generated", assets.c.asset_id),

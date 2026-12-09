@@ -144,6 +144,9 @@ export default function ProductsPage() {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null)
   const [selectedReferenceImage, setSelectedReferenceImage] = useState<{ documentId: string; url: string } | null>(null)
+  const [photoUploading, setPhotoUploading] = useState(false)
+  const [photoUploadError, setPhotoUploadError] = useState<string | null>(null)
+  const photoInput = useRef<HTMLInputElement>(null)
   const [pendingProduct, setPendingProduct] = useState<Product | null>(null)
   const [saving, setSaving] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
@@ -280,6 +283,32 @@ export default function ProductsPage() {
     const allowedImages = [product.image_url, ...(product.gallery_image_urls ?? [])]
     if (purpose === 'reference' && allowedImages.includes(pickedImage)) params.set('ref_image_url', pickedImage)
     router.push(`/batch?${params.toString()}`)
+  }
+
+  async function uploadProductPhoto(file: File) {
+    const product = selectedProduct
+    if (!product || product.visibility !== 'private') return
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type) || file.size === 0 || file.size > 15 * 1024 * 1024) {
+      setPhotoUploadError('请选择 15 MB 以内的 JPG、PNG 或 WebP 图片。')
+      return
+    }
+    setPhotoUploading(true)
+    setPhotoUploadError(null)
+    try {
+      const uploaded = await api.upload(file)
+      const result = await api.addProductPhoto(product.document_id, uploaded.url)
+      setSelectedProduct((current) => current?.document_id === product.document_id
+        ? { ...current, gallery_image_urls: result.gallery_image_urls }
+        : current)
+      setProducts((current) => current.map((item) => item.document_id === product.document_id
+        ? { ...item, gallery_image_urls: result.gallery_image_urls }
+        : item))
+      setSelectedReferenceImage({ documentId: product.document_id, url: uploaded.url })
+    } catch (error) {
+      setPhotoUploadError(error instanceof Error ? error.message : '图片上传失败，请重试。')
+    } finally {
+      setPhotoUploading(false)
+    }
   }
 
   const pendingAction = pendingProduct ? ACTIONS[productAction(pendingProduct)] : null
@@ -460,7 +489,23 @@ export default function ProductsPage() {
       {selectedProduct && <div className="fixed inset-0 z-50 flex justify-end"><button aria-label="关闭详情" className="absolute inset-0 bg-black/55" onClick={() => setSelectedProduct(null)} /><aside className="relative z-10 flex h-full w-full max-w-md flex-col border-l bg-background shadow-2xl"><div className="flex items-start justify-between gap-2 border-b p-4"><div className="min-w-0"><p className="text-xs uppercase tracking-wider text-primary">商品详情</p>
         {detailTitle ? <><h2 title={detailTitle} className="mt-1 line-clamp-3 break-words font-semibold">{detailTitle}</h2><p className="mt-1 break-all font-mono text-xs text-muted-foreground">SKU：{selectedProduct.sku_code}</p></> : <h2 className="mt-1 break-all font-mono font-semibold">{selectedProduct.sku_code}</h2>}
       </div><Button variant="ghost" size="icon" className="shrink-0" aria-label="关闭商品详情" onClick={() => setSelectedProduct(null)}><X className="h-5 w-5" /></Button></div><div className="min-h-0 flex-1 overflow-y-auto">
-        <ProductPhotoGallery key={selectedProduct.document_id} images={[selectedProduct.image_url, ...(selectedProduct.gallery_image_urls ?? [])]} onImageSelect={(url) => setSelectedReferenceImage({ documentId: selectedProduct.document_id, url })} />
+        <ProductPhotoGallery key={selectedProduct.document_id} images={[selectedProduct.image_url, ...(selectedProduct.gallery_image_urls ?? [])]}
+	          onImageSelect={(url) => setSelectedReferenceImage({ documentId: selectedProduct.document_id, url })}
+          onImageError={(url) => setSelectedReferenceImage((current) => current?.documentId === selectedProduct.document_id && current.url === url ? { ...current, url: '' } : current)}
+          renderActions={() => selectedProduct.visibility === 'private' ? <div className="space-y-2 px-4 pb-3">
+            <input ref={photoInput} type="file" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" className="hidden" aria-label="上传商品相册图片"
+              disabled={photoUploading} onChange={(event) => {
+                const file = event.currentTarget.files?.[0]
+                if (file) void uploadProductPhoto(file)
+                event.currentTarget.value = ''
+              }} />
+            <Button type="button" variant="outline" className="w-full" disabled={photoUploading} onClick={() => photoInput.current?.click()}>
+              {photoUploading ? <Loader2 className="animate-spin" aria-hidden="true" /> : <UploadCloud aria-hidden="true" />}
+              {photoUploading ? '正在上传图片…' : '上传我的图片'}
+            </Button>
+            {photoUploadError && <p role="alert" className="text-xs text-destructive">{photoUploadError}</p>}
+            <p className="text-center text-xs text-muted-foreground">上传后保存到此商品相册，JPG、PNG 或 WebP，最大 15 MB</p>
+          </div> : null} />
         <div className="space-y-5 p-5"><div className="flex flex-wrap gap-2"><Badge>{selectedProduct.visibility === 'global' ? '公共参考' : '企业私有'}</Badge><Badge variant="outline">{indexLabel(selectedProduct.index_status)}</Badge></div><div className="grid grid-cols-2 gap-4 text-sm">{[['品类', selectedProduct.category], ['风格', selectedProduct.style], ['颜色', selectedProduct.color], ['材料', selectedProduct.material], ['季节', selectedProduct.season], ['销量', selectedProduct.sales_count.toLocaleString()]].map(([label, value]) => <div key={label}><p className="text-xs text-muted-foreground">{label}</p><p className="mt-1">{value || '—'}</p></div>)}</div>
           <div>
             <div className="flex items-center justify-between gap-2">

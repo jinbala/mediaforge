@@ -300,6 +300,18 @@ export const api = {
     formData.append('file', file)
     return requestFormData<{ url: string }>('/v1/upload', formData, 120000)
   },
+  uploadGalleryImage: (file: File, folderName: string) => {
+    const formData = new FormData()
+    formData.append('file', file)
+    formData.append('folder_name', folderName)
+    return requestFormData<{ id: string; kind: 'uploaded'; original_name: string; file_url: string; folder_id: string; created_at: string }>(
+      '/v1/gallery/uploads', formData, 120000,
+    )
+  },
+  addProductPhoto: (documentId: string, url: string) =>
+    requestJson<{ gallery_image_urls: string[] }>('/v1/products/photos', {
+      method: 'PUT', body: JSON.stringify({ document_id: documentId, url }),
+    }),
   importSingleProduct: (formData: FormData) =>
     requestFormData<{ accepted: number; batch_id: string }>('/v1/rag/ingest/image', formData, 120000),
   previewProductImport: (catalog: File, signal: AbortSignal) => {

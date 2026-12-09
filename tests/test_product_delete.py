@@ -47,6 +47,7 @@ async def catalog(monkeypatch):
     store = SimpleNamespace(delete=AsyncMock())
     redis = SimpleNamespace(incr=AsyncMock())
     monkeypatch.setattr(products, "get_engine", lambda: engine)
+    monkeypatch.setattr(products, "get_settings", lambda: SimpleNamespace(minio_public_base_url="/api/v1/files"))
     monkeypatch.setattr(product_catalog, "get_engine", lambda: engine)
     monkeypatch.setattr(products, "get_vector_store", lambda: store)
     monkeypatch.setattr(products, "get_redis", AsyncMock(return_value=redis))
@@ -257,6 +258,29 @@ async def test_product_note_update_rejects_other_tenant_and_public_products(cata
     for headers in ({}, other_tenant):
         visible = (await client.get(base, headers=headers)).json()["products"]
         assert all(row["product_note"] is None for row in visible)
+
+
+async def test_add_uploaded_photo_to_own_private_product(catalog):
+    client, _, _, (private, other, public, _) = catalog
+    uploaded_url = f"/api/v1/files/uploads/{private.split(':', 1)[0]}/{'a' * 32}.png"
+    response = await client.put(
+        "/api/v1/products/photos", json={"document_id": private, "url": uploaded_url}
+    )
+    assert response.status_code == 200
+    expected = ["https://example.test/gallery.jpg", uploaded_url]
+    assert response.json() == {"gallery_image_urls": expected}
+    assert (await client.put(
+        "/api/v1/products/photos", json={"document_id": private, "url": uploaded_url}
+    )).json() == {"gallery_image_urls": expected}
+
+    for document_id in (other, public):
+        assert (await client.put(
+            "/api/v1/products/photos", json={"document_id": document_id, "url": uploaded_url}
+        )).status_code == 404
+    assert (await client.put(
+        "/api/v1/products/photos",
+        json={"document_id": private, "url": "https://evil.example/image.png"},
+    )).status_code == 422
 
 
 async def test_product_note_update_validates_length_and_nul(catalog):

@@ -23,7 +23,7 @@ before(async () => {
 })
 
 const image = (id, job_id = 'source-a', sku_id = '540') => ({
-  id, job_id, sku_id, file_url: `/api/v1/files/${id}.png`, output_type: 'main_image', platform: null, created_at: null,
+  id, kind: 'generated', job_id, sku_id, file_url: `/api/v1/files/${id}.png`, output_type: 'main_image', platform: null, created_at: null,
 })
 const asset = (asset_id, status, extra = {}) => ({ asset_id, source_url: image(asset_id).file_url, status, attempt: status === 'waiting' ? 0 : 1, ...extra })
 const review = (attempt, note = '人工核对通过') => ({ attempt, note, reviewed_at: '2026-12-04T01:10:00Z', reviewer_id: 'operator-1' })
@@ -50,6 +50,21 @@ test('standard image can be picked directly; rejects wrong SKU and keeps referen
   assert.deepEqual(changed.targets, [])
   assert.equal(changed.trialId, '')
   assert.equal(buildStyleRequest(changed), null)
+})
+
+test('folder imports can only be used as style references, never targets', () => {
+  const { emptyStyleDraft, setStyleReference, toggleStyleTarget, buildStyleRequest } = workflow
+  const imported = { ...image('local', 'unused', 'look.png'), kind: 'uploaded', job_id: null, original_name: 'look.png' }
+  const target = image('target')
+  const reference = { kind: 'upload', url: imported.file_url, originalName: imported.original_name }
+  let draft = setStyleReference(emptyStyleDraft, reference)
+  draft = { ...toggleStyleTarget(draft, target), trialId: target.id }
+  assert.equal(toggleStyleTarget(draft, imported), draft)
+  assert.deepEqual(buildStyleRequest(draft), {
+    sku_id: '540', reference_upload_url: imported.file_url, target_asset_ids: ['target'],
+    trial_asset_id: 'target', requirements: '优先保留同色原图的颜色、场景、构图和主体内容；仅按标准图修正款式细节，不换色、不更换原图场景。',
+    confirm_same_product: false,
+  })
 })
 
 test('cross-task confirmation includes the gallery reference and resets on selection changes', () => {
@@ -149,17 +164,23 @@ test('wire contract: parses attempts, history and review, and sends versioned mu
     asset(trial.asset_id, 'queued', { attempt: 4, instruction, history: [...history, previous] }), submitted.items[1],
   ] }
   const queue = [
-    { items: [{ kind: 'generated', ...image('normal') }, { kind: 'recolor', ...image('recolor') }], has_more: true },
+    { items: [{ ...image('normal') }, {
+      kind: 'uploaded', id: 'local-1', job_id: null, sku_id: 'look.png', original_name: 'look.png',
+      file_url: '/api/v1/files/gallery/uploads/look.png', output_type: '本地导入图片', platform: null, created_at: null,
+    }, { ...image('recolor'), kind: 'recolor' }], has_more: true },
     { url: image('upload').file_url }, fixture, { items: [fixture] }, fixture, approved, submitted, retried,
   ]
   const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(queue.shift()))
   const signal = new AbortController().signal
   const page = await styleUnifyApi.gallery('540 同款', 24, signal)
-  assert.deepEqual(page, { items: [image('normal')], hasMore: true })
+  assert.deepEqual(page, { items: [image('normal'), {
+    kind: 'uploaded', id: 'local-1', job_id: null, sku_id: 'look.png', original_name: 'look.png',
+    file_url: '/api/v1/files/gallery/uploads/look.png', output_type: '本地导入图片', platform: null, created_at: null,
+  }], hasMore: true })
   const [galleryUrl, galleryOptions] = fetch.mock.calls[0].arguments
   const url = new URL(galleryUrl, 'https://example.invalid')
   assert.equal(url.pathname, '/api/v1/gallery')
-  assert.deepEqual(Object.fromEntries(url.searchParams), { kind: 'generated', q: '540 同款', offset: '24', limit: '24', folder: 'all' })
+  assert.deepEqual(Object.fromEntries(url.searchParams), { kind: 'all', q: '540 同款', offset: '24', limit: '24', folder: 'all' })
   assert.equal(galleryOptions.method, 'GET')
 
   const uploadUrl = await styleUnifyApi.upload(new File(['image'], 'standard.png', { type: 'image/png' }))
@@ -254,9 +275,9 @@ test('folder wire contract: source filters, paged history, optional creation fol
   const unfiled = { ...fixture, folder_id: null }
   const queue = [
     { items: [
-      { kind: 'generated', ...image('ordinary') },
-      { kind: 'generated', ...image('video'), output_type: 'video' },
-      { kind: 'generated', ...image('deleted'), deleted_at: '2026-12-06T00:00:00Z' },
+      { ...image('ordinary') },
+      { ...image('video'), output_type: 'video' },
+      { ...image('deleted'), deleted_at: '2026-12-06T00:00:00Z' },
     ], has_more: false },
     { items: [fixture], has_more: true },
     { items: Array(25).fill(unfiled) },

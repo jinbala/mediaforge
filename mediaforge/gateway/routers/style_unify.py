@@ -3,9 +3,12 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import select
 
 from mediaforge.db.engine import get_engine
+from mediaforge.db.gallery_trash import is_trashed
 from mediaforge.db.recolor_store import RecolorError, RecolorStore, request_hash
+from mediaforge.db.tables import GalleryUploadTable
 from mediaforge.db.style_unify_store import (
     FolderFilter,
     StyleUnifyError,
@@ -70,7 +73,7 @@ async def _snapshot(store: StyleUnifyStore, tenant_id: UUID, payload: StyleCreat
     asset_ids = list(payload.target_asset_ids)
     if payload.reference_asset_id:
         asset_ids.append(payload.reference_asset_id)
-    assets = await RecolorStore(store.engine).source_assets(tenant_id, asset_ids)
+    assets = await RecolorStore(store.engine).source_assets(tenant_id, asset_ids, allow_manual_approved=True)
     if any(row["sku_id"] != payload.sku_id for row in assets.values()):
         raise StyleUnifyError(422, "标准图和目标图必须属于所选 SKU")
     if len({row["job_id"] for row in assets.values()}) > 1 and not payload.confirm_same_product:
@@ -87,9 +90,30 @@ async def _snapshot(store: StyleUnifyStore, tenant_id: UUID, payload: StyleCreat
     if payload.reference_asset_id:
         reference = source_key(payload.reference_asset_id)
     else:
-        reference = input_object_key(storage, payload.reference_upload_url or "", tenant_id, ())
-        if not reference.startswith(f"uploads/{tenant_id}/"):
-            raise StyleUnifyError(422, "请上传标准图或使用图库图片标识")
+        reference_url = payload.reference_upload_url or ""
+        bases = ["/api/v1/files"]
+        if storage.public_base_url:
+            bases.append(storage.public_base_url.rstrip("/"))
+        gallery_key = next((
+            reference_url.removeprefix(f"{base}/")
+            for base in bases if reference_url.startswith(f"{base}/")
+            and reference_url.removeprefix(f"{base}/").startswith(f"gallery/uploads/{tenant_id}/")
+        ), None)
+        if gallery_key is not None:
+            table = GalleryUploadTable.__table__
+            async with store.engine.connect() as connection:
+                uploaded_id = await connection.scalar(select(table.c.id).where(
+                    table.c.tenant_id == tenant_id,
+                    table.c.object_key == gallery_key,
+                    ~is_trashed(tenant_id, "uploaded", table.c.id),
+                ))
+            if uploaded_id is None:
+                raise StyleUnifyError(422, "所选导入图片已移除或不可访问")
+            reference = gallery_key
+        else:
+            reference = input_object_key(storage, reference_url, tenant_id, ())
+            if not reference.startswith(f"uploads/{tenant_id}/"):
+                raise StyleUnifyError(422, "请上传标准图或使用图库图片标识")
     items = []
     for asset_id in payload.target_asset_ids:
         key = source_key(asset_id)

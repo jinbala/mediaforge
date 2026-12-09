@@ -387,7 +387,7 @@ function TaskDetail({ jobId, skuFocus, onBack }: { jobId: string; skuFocus: stri
         <CardContent className="space-y-4">
           {!results.length && activeFailures.length > 0
             ? <p className="text-sm text-muted-foreground">暂无已确认的素材结果。</p>
-            : <AssetGallery assets={results} />}
+            : <AssetGallery assets={results} jobId={job.job_id} canManualApprove={role === 'admin' || role === 'reviewer'} />}
           {activeFailures.length > 0 && (
             <section aria-label="进行中的 SKU · 失败尝试" className="space-y-2 rounded-md border p-3">
               <h3 className="text-sm font-medium">进行中的 SKU · 失败尝试</h3>

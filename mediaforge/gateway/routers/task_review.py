@@ -29,6 +29,7 @@ reviews = AssetReviewTable.__table__
 audit = AuditLogTable.__table__
 MAX_EXPORT_BYTES = 256 * 1024 * 1024
 MAX_EXPORT_SLOTS = 300
+QC_FAILURE_MARKER = "生成图质量检查未通过:"
 
 
 class AssetReview(BaseModel):
@@ -117,6 +118,44 @@ async def review_asset(
             metadata={"job_id": str(job_id), "asset_id": str(asset_id), **payload.model_dump()},
         ))
     return {"asset_id": asset_id, **values}
+
+
+@router.post("/{job_id}/reviews/{asset_id}/manual-approve")
+async def manually_approve_failed_asset(
+    job_id: UUID, asset_id: UUID,
+    principal: tuple[User, Tenant] = Depends(get_current_principal),
+    store: JobStore = Depends(get_job_store),
+):
+    user, tenant = principal
+    check_role(user, "admin", "reviewer")
+    async with store.engine.begin() as connection:
+        await _job(connection, tenant.tenant_id, job_id, lock=True)
+        asset = (await connection.execute(select(assets).where(
+            assets.c.job_id == job_id, assets.c.asset_id == asset_id,
+        ))).mappings().first()
+        if not asset or not asset["file_path"]:
+            raise HTTPException(status_code=404, detail="找不到该版本的图片文件")
+        if asset["status"] != "failed" or QC_FAILURE_MARKER not in (asset["error_msg"] or ""):
+            raise HTTPException(status_code=409, detail="仅可人工通过有文件的质检失败素材")
+
+        slot = select(assets.c.asset_id).where(
+            assets.c.job_id == job_id, assets.c.sku_id == asset["sku_id"],
+            assets.c.output_type == asset["output_type"], assets.c.platform == asset["platform"],
+        )
+        await connection.execute(update(reviews).where(reviews.c.asset_id.in_(slot)).values(final=False))
+        values = {
+            "decision": "approved", "reasons": [],
+            "note": "人工通过机器质检失败素材", "final": True,
+            "reviewer_id": user.user_id, "updated_at": datetime.now(timezone.utc),
+        }
+        await connection.execute(insert(reviews).values(asset_id=asset_id, **values).on_conflict_do_update(
+            index_elements=[reviews.c.asset_id], set_=values,
+        ))
+        await connection.execute(audit.insert().values(
+            user_id=user.user_id, tenant_id=tenant.tenant_id, action="asset_manual_approval",
+            metadata={"job_id": str(job_id), "asset_id": str(asset_id), "machine_status": asset["status"]},
+        ))
+    return {"asset_id": asset_id, **values, "manual_approved": True}
 
 
 def _filename_part(value: str) -> str:

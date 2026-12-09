@@ -149,6 +149,17 @@ class MinioStorage:
         key = f"uploads/{tenant_id}/{upload_id}.{clean_ext}"
         return await self._put(key, data, clean_ext)
 
+    async def save_gallery_upload(
+        self,
+        tenant_id: str,
+        upload_id: str,
+        data: bytes,
+        ext: str,
+    ) -> str:
+        clean_ext = ext.lower().lstrip(".")
+        key = f"gallery/uploads/{tenant_id}/{upload_id}.{clean_ext}"
+        return await self._put(key, data, clean_ext)
+
     async def save_rag_product_image(
         self,
         scope: str,

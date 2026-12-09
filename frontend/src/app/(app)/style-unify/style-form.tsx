@@ -68,7 +68,11 @@ export function StyleForm({ active, controls, folder, onFolder, revision, onCrea
             {operation === 'upload' && <p role="status" className="text-sm">正在上传标准图…</p>}
             {error?.kind === 'upload' && <StyleAlert>{error.message}</StyleAlert>}
             {draft.reference && <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-              <span className="break-all">{draft.reference.kind === 'gallery' ? `图库 · 任务 ${draft.reference.image.job_id}` : '已上传的标准图'}</span>
+              <span className="break-all">{draft.reference.kind === 'gallery'
+                ? draft.reference.image.kind === 'uploaded'
+                  ? `本地导入图片 · ${draft.reference.image.original_name ?? draft.reference.image.sku_id}`
+                  : `图库 · 任务 ${draft.reference.image.job_id}`
+                : draft.reference.originalName ? `本地导入图片 · ${draft.reference.originalName}` : '已上传的标准图'}</span>
               <Button type="button" size="sm" variant="ghost" onClick={() => setDraft((current) => setStyleReference(current, null))}>移除标准图</Button>
             </div>}
           </div>
@@ -82,7 +86,7 @@ export function StyleForm({ active, controls, folder, onFolder, revision, onCrea
                 <StylePhoto url={image.file_url} label={`目标 ${index + 1}`} />
                 <label className="flex min-w-0 items-center gap-2 text-sm">
                   <input type="radio" name="style-trial" checked={draft.trialId === image.id} onChange={() => setDraft((current) => ({ ...current, trialId: image.id }))} />
-                  <span className="min-w-0">试修图 {index + 1}<span className="block truncate text-xs text-muted-foreground" title={image.job_id}>任务 {image.job_id}</span></span>
+                  <span className="min-w-0">试修图 {index + 1}<span className="block truncate text-xs text-muted-foreground" title={image.job_id ?? ''}>任务 {image.job_id}</span></span>
                 </label>
                 <Button type="button" size="sm" variant="ghost" aria-label={`移除目标 ${index + 1}`} onClick={() => setDraft((current) => toggleStyleTarget(current, image))}>移除</Button>
               </li>)}
@@ -98,7 +102,9 @@ export function StyleForm({ active, controls, folder, onFolder, revision, onCrea
 
     <SourceGallery active={active} sku={sku} draft={draft} controls={controls} folder={folder} revision={revision} onFolder={onFolder}
       onTarget={(image) => setDraft((current) => toggleStyleTarget(current, image))}
-      onReference={(image) => setDraft((current) => setStyleReference(current, { kind: 'gallery', image }))} />
+      onReference={(image) => setDraft((current) => setStyleReference(current, image.kind === 'uploaded'
+        ? { kind: 'upload', url: image.file_url, originalName: image.original_name ?? image.sku_id }
+        : { kind: 'gallery', image }))} />
 
     <section className="space-y-3 rounded-xl border bg-card p-3 sm:p-4" aria-labelledby="style-requirements-title">
       <h2 id="style-requirements-title" className="font-semibold">2. 补充要求并提交试修</h2>
@@ -172,32 +178,41 @@ function SourceGallery({ active, sku, draft, controls, folder, revision, onFolde
   }
 
   return <section className="min-w-0 space-y-3" aria-labelledby="style-gallery-title">
-    <h3 id="style-gallery-title" className="font-semibold">普通生成图库</h3>
+    <h3 id="style-gallery-title" className="font-semibold">图库</h3>
     <StyleFolderBar controls={controls} filter={folder} allLabel="全部图片" onFilter={(value) => {
       if (value !== folder) { onFolder(value); setRequest({ ...request, folder: value, revision, offset: 0 }) }
     }} />
     <form onSubmit={search} className="flex flex-wrap gap-2">
-      <Input type="search" value={query} onChange={(event) => setQuery(event.target.value)} maxLength={120} className="max-w-md" placeholder="搜索 SKU、任务或图片类型" aria-label="搜索普通生成图库" />
+      <Input type="search" value={query} onChange={(event) => setQuery(event.target.value)} maxLength={120} className="max-w-md" placeholder="搜索 SKU、任务或图片类型" aria-label="搜索图库" />
       <Button type="submit" variant="outline">搜索</Button>
       {sku && <Button type="button" variant="ghost" onClick={() => { setQuery(sku.slice(0, 120)); setRequest({ query: sku.slice(0, 120), offset: 0, folder, revision }) }}>搜索当前 SKU</Button>}
     </form>
     {loading && <p role="status" className="text-sm text-muted-foreground">正在加载图库…</p>}
     {error && <div className="space-y-2"><StyleAlert>{error}</StyleAlert><Button type="button" variant="outline" onClick={() => setReload((value) => value + 1)}>重试加载</Button></div>}
-    {!loading && !error && !page?.items.length && <p className="rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground">本页没有匹配的普通生成图。</p>}
+    {!loading && !error && !page?.items.length && <p className="rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground">本页没有匹配的图库图片。</p>}
     {!loading && !error && page && <div className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6">
       {page.items.map((image) => {
-        const sameSku = !sku || image.sku_id === sku
+        const uploaded = image.kind === 'uploaded'
+        const sameSku = uploaded || !sku || image.sku_id === sku
         const standardImage = isReferenceImage(image, draft.reference)
-        const selectedReference = draft.reference?.kind === 'gallery' && draft.reference.image.id === image.id
+        const selectedReference = draft.reference?.kind === 'gallery'
+          ? draft.reference.image.id === image.id
+          : uploaded && draft.reference?.kind === 'upload' && draft.reference.url === image.file_url && Boolean(draft.reference.originalName)
         const target = draft.targets.some(({ id }) => image.id === id)
         return <article key={image.id} className="min-w-0 space-y-2 rounded-md border p-2">
-          <StylePhoto url={image.file_url} label={`SKU ${image.sku_id} · ${image.output_type}`} />
-          <p className="truncate text-xs text-muted-foreground" title={image.job_id}>任务 {image.job_id}</p>
+          <StylePhoto url={image.file_url} label={uploaded ? `本地导入图片 · ${image.original_name ?? image.sku_id}` : `SKU ${image.sku_id} · ${image.output_type}`} />
+          {uploaded
+            ? <p className="truncate text-xs text-muted-foreground" title={image.original_name}>本地导入图片 · {image.original_name ?? image.sku_id}</p>
+            : <p className="truncate text-xs text-muted-foreground" title={image.job_id ?? ''}>任务 {image.job_id}</p>}
           <p className="text-xs text-muted-foreground">{[image.platform, styleDate(image.created_at)].filter(Boolean).join(' · ')}</p>
-          {!sameSku && <p className="text-xs text-muted-foreground">仅可选择同 SKU</p>}
+          {!uploaded && !sameSku && <p className="text-xs text-muted-foreground">仅可选择同 SKU</p>}
           <div className="flex flex-wrap gap-1">
-            <Button type="button" size="sm" variant={selectedReference ? 'secondary' : 'outline'} aria-pressed={selectedReference} disabled={!sameSku || selectedReference} onClick={() => onReference(image)}>{selectedReference ? '已设标准图' : '设为标准图'}</Button>
-            <Button type="button" size="sm" variant={target ? 'default' : 'outline'} aria-pressed={target} disabled={!sameSku || standardImage} onClick={() => onTarget(image)}>{target ? '已选为目标' : standardImage ? '标准图不可修' : '选作目标'}</Button>
+            {uploaded
+              ? <Button type="button" size="sm" variant={selectedReference ? 'secondary' : 'outline'} aria-pressed={selectedReference} disabled={selectedReference} onClick={() => onReference(image)}>{selectedReference ? '已设标准图' : '设为标准图'}</Button>
+              : <>
+                <Button type="button" size="sm" variant={selectedReference ? 'secondary' : 'outline'} aria-pressed={selectedReference} disabled={!sameSku || selectedReference} onClick={() => onReference(image)}>{selectedReference ? '已设标准图' : '设为标准图'}</Button>
+                <Button type="button" size="sm" variant={target ? 'default' : 'outline'} aria-pressed={target} disabled={!sameSku || standardImage} onClick={() => onTarget(image)}>{target ? '已选为目标' : standardImage ? '标准图不可修' : '选作目标'}</Button>
+              </>}
           </div>
         </article>
       })}

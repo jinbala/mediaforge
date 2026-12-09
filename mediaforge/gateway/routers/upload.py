@@ -35,6 +35,7 @@ async def read_file(
     allowed_prefixes = (
         f"assets/{tenant_id}/",
         f"uploads/{tenant_id}/",
+        f"gallery/uploads/{tenant_id}/",
         f"rag/products/{tenant_id}/",
         "rag/products/global/",
     )

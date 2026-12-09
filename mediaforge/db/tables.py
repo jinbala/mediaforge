@@ -540,6 +540,20 @@ class StyleUnifyJobTable(Base):
     )
 
 
+class GalleryUploadTable(Base):
+    __tablename__ = "gallery_uploads"
+
+    id = Column(UUID(as_uuid=True), primary_key=True)
+    tenant_id = Column(
+        UUID(as_uuid=True), ForeignKey("tenants.tenant_id", ondelete="CASCADE"), nullable=False
+    )
+    object_key = Column(Text, nullable=False, unique=True)
+    original_name = Column(String(255), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_gallery_upload_tenant_created", "tenant_id", "created_at"),)
+
+
 class GalleryFolderTable(Base):
     __tablename__ = "gallery_folders"
 

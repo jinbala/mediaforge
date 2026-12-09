@@ -1,14 +1,18 @@
+import asyncio
 from datetime import UTC, datetime
+from io import BytesIO
+from pathlib import PurePosixPath
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from pydantic import BaseModel, Field, StringConstraints
-from sqlalchemy import JSON, String, and_, cast, func, literal, select, tuple_, union_all
+from sqlalchemy import JSON, String, Uuid, and_, cast, func, literal, or_, select, tuple_, union_all
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+from PIL import Image
 
 from mediaforge.db.engine import get_engine
 from mediaforge.db.gallery_trash import is_trashed, trash_items, trash_key
@@ -18,6 +22,7 @@ from mediaforge.db.tables import (
     AssetTable,
     GalleryFolderItemTable,
     GalleryFolderTable,
+    GalleryUploadTable,
     JobTable,
     RecolorJobTable,
     RecolorVersionTable,
@@ -27,6 +32,7 @@ from mediaforge.db.tables import (
 from mediaforge.gateway.dependencies import get_tenant_only
 from mediaforge.models.job import DETAIL_VARIANTS, GALLERY_TEMPLATE_OUTPUTS, OutputType
 from mediaforge.models.tenant import Tenant
+from mediaforge.storage import get_storage
 
 router = APIRouter(prefix="/api/v1/gallery", tags=["gallery"])
 TenantDep = Annotated[Tenant, Depends(get_tenant_only)]
@@ -34,9 +40,13 @@ FolderFilter = Literal["all", "unfiled", "trash"] | UUID
 MAX_PAGE_SIZE = 100
 MAX_MOVE_ITEMS = 100
 MAX_TRASH_ITEMS = 100
+MAX_GALLERY_UPLOAD_BYTES = 15 * 1024 * 1024
+MAX_GALLERY_UPLOAD_PIXELS = 20_000_000
+GALLERY_IMAGE_FORMATS = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp"}
 
 folders = GalleryFolderTable.__table__
 folder_items = GalleryFolderItemTable.__table__
+gallery_uploads = GalleryUploadTable.__table__
 FOLDER_COLUMNS = (folders.c.id, folders.c.name, folders.c.created_at)
 
 
@@ -53,7 +63,7 @@ class FolderName(BaseModel):
 
 
 class FolderItem(BaseModel):
-    kind: Literal["generated", "recolor"]
+    kind: Literal["generated", "recolor", "uploaded"]
     id: UUID
 
 
@@ -79,6 +89,8 @@ ITEM_COLUMNS = (
     "platform",
     "file_url",
     "created_at",
+    "original_name",
+    "machine_status",
     "review_status",
     "is_final",
     "color_name",
@@ -104,6 +116,8 @@ def _items_query(tenant_id, kind: str, query: str, job_id: UUID | None = None):
             assets.c.platform.label("platform"),
             assets.c.file_path.label("file_url"),
             assets.c.created_at.label("created_at"),
+            literal(None, type_=String()).label("original_name"),
+            assets.c.status.label("machine_status"),
             reviews.c.decision.label("review_status"),
             func.coalesce(reviews.c.final, False).label("is_final"),
             literal(None, type_=String()).label("color_name"),
@@ -118,7 +132,10 @@ def _items_query(tenant_id, kind: str, query: str, job_id: UUID | None = None):
             assets.c.tenant_id == tenant_id,
             jobs.c.tenant_id == tenant_id,
             jobs.c.source != "demo",
-            assets.c.status == AssetStatus.success,
+            or_(
+                assets.c.status == AssetStatus.success,
+                and_(assets.c.status == AssetStatus.failed, reviews.c.decision == "approved"),
+            ),
             assets.c.file_path.is_not(None),
             assets.c.output_type.in_([item.value for item in OutputType]),
         )
@@ -139,6 +156,8 @@ def _items_query(tenant_id, kind: str, query: str, job_id: UUID | None = None):
             literal(None, type_=String()).label("platform"),
             recolor_versions.c.file_key.label("file_url"),
             recolor_versions.c.created_at.label("created_at"),
+            literal(None, type_=String()).label("original_name"),
+            literal(None, type_=String()).label("machine_status"),
             recolor_versions.c.review["decision"].as_string().label("review_status"),
             recolor_versions.c.is_final.label("is_final"),
             literal(None, type_=String()).label("color_name"),
@@ -154,12 +173,33 @@ def _items_query(tenant_id, kind: str, query: str, job_id: UUID | None = None):
             recolor_versions.c.file_key.is_not(None),
         )
     )
+    uploaded = select(
+        gallery_uploads.c.id.label("id"),
+        literal("uploaded", type_=String()).label("kind"),
+        literal(None, type_=Uuid()).label("job_id"),
+        gallery_uploads.c.original_name.label("sku_id"),
+        literal("本地导入图片", type_=String()).label("output_type"),
+        literal(None, type_=String()).label("platform"),
+        gallery_uploads.c.object_key.label("file_url"),
+        gallery_uploads.c.created_at.label("created_at"),
+        gallery_uploads.c.original_name.label("original_name"),
+        literal(None, type_=String()).label("machine_status"),
+        literal(None, type_=String()).label("review_status"),
+        literal(False).label("is_final"),
+        literal(None, type_=String()).label("color_name"),
+        literal(None, type_=JSON()).label("snapshot"),
+    ).where(
+        gallery_uploads.c.tenant_id == tenant_id,
+        gallery_uploads.c.original_name.ilike(pattern) if query else literal(True),
+    )
     combined = (
         generated
         if kind == "generated"
         else recolor
         if kind == "recolor"
-        else union_all(generated, recolor)
+        else uploaded
+        if kind == "uploaded"
+        else union_all(generated, recolor, uploaded)
     ).subquery()
     query_stmt = select(*(combined.c[name] for name in ITEM_COLUMNS))
     if job_id is not None:
@@ -175,6 +215,7 @@ def _items_query(tenant_id, kind: str, query: str, job_id: UUID | None = None):
 
 def _decorate(row) -> dict:
     result = dict(row)
+    result["manual_approved"] = result.get("machine_status") == AssetStatus.failed and result.get("review_status") == "approved"
     platform = result["platform"] or ""
     base_platform, _, variant = platform.partition(":")
     result["template_eligible"] = bool(
@@ -189,6 +230,12 @@ def _decorate(row) -> dict:
             else ":" not in platform
         )
     )
+    if result["kind"] == "uploaded":
+        result["file_url"] = f"/api/v1/files/{result['file_url']}"
+        result["template_eligible"] = False
+        result["manual_approved"] = False
+        result.pop("snapshot", None)
+        return result
     if result["kind"] == "recolor":
         snapshot = result.pop("snapshot")
         version_kind, color_id, slot_id = result["output_type"].split(":", 2)
@@ -203,6 +250,87 @@ def _decorate(row) -> dict:
     return result
 
 
+def _inspect_gallery_image(data: bytes) -> str:
+    with Image.open(BytesIO(data), formats=list(GALLERY_IMAGE_FORMATS)) as image:
+        image_format = image.format
+        if (
+            image_format not in GALLERY_IMAGE_FORMATS
+            or image.width < 1 or image.height < 1
+            or image.width * image.height > MAX_GALLERY_UPLOAD_PIXELS
+            or getattr(image, "n_frames", 1) != 1
+        ):
+            raise ValueError("Unsupported image")
+        image.verify()
+    with Image.open(BytesIO(data), formats=list(GALLERY_IMAGE_FORMATS)) as image:
+        image.load()
+    return GALLERY_IMAGE_FORMATS[image_format]
+
+
+@router.post("/uploads", status_code=201)
+async def upload_gallery_image(
+    tenant: TenantDep,
+    file: UploadFile = File(...),
+    folder_name: Annotated[str, Form(min_length=1, max_length=80)] = "",
+    engine=Depends(get_gallery_engine),
+):
+    try:
+        clean_folder_name = FolderName(name=folder_name).name
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="请输入有效的文件夹名称") from exc
+    try:
+        data = await file.read(MAX_GALLERY_UPLOAD_BYTES + 1)
+    finally:
+        await file.close()
+    if not data or len(data) > MAX_GALLERY_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="图片必须大于 0 且不超过 15 MiB")
+    try:
+        extension = await asyncio.to_thread(_inspect_gallery_image, data)
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise HTTPException(
+            status_code=422, detail="请上传有效的静态 JPG、PNG 或 WebP 图片（最大 2000 万像素）",
+        ) from exc
+
+    original_name = PurePosixPath((file.filename or "图片").replace("\\", "/")).name
+    original_name = "".join(char for char in original_name if char >= " " and char != "\x7f")[:255]
+    original_name = original_name or "图片"
+    tenant_id = tenant.tenant_id
+    async with engine.begin() as connection:
+        await _lock_workspace_gallery_writes(connection, tenant_id)
+        folder_insert = _gallery_insert(connection, folders).values(
+            id=uuid4(), tenant_id=tenant_id, name=clean_folder_name, created_at=datetime.now(UTC),
+        ).on_conflict_do_nothing(index_elements=[folders.c.tenant_id, folders.c.name])
+        folder_id = await connection.scalar(folder_insert.returning(folders.c.id))
+        if folder_id is None:
+            folder_id = await connection.scalar(
+                select(folders.c.id).where(
+                    folders.c.tenant_id == tenant_id, folders.c.name == clean_folder_name,
+                )
+            )
+
+    upload_id = uuid4()
+    object_key = f"gallery/uploads/{tenant_id}/{upload_id.hex}.{extension}"
+    try:
+        file_url = await get_storage().save_gallery_upload(
+            str(tenant_id), upload_id.hex, data, extension,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="无法保存图库图片，请重试") from exc
+
+    created_at = datetime.now(UTC)
+    async with engine.begin() as connection:
+        await connection.execute(gallery_uploads.insert().values(
+            id=upload_id, tenant_id=tenant_id, object_key=object_key,
+            original_name=original_name, created_at=created_at,
+        ))
+        await connection.execute(folder_items.insert().values(
+            tenant_id=tenant_id, kind="uploaded", image_id=upload_id, folder_id=folder_id,
+        ))
+    return {
+        "id": str(upload_id), "kind": "uploaded", "original_name": original_name,
+        "file_url": file_url, "folder_id": str(folder_id), "created_at": created_at,
+    }
+
+
 @router.get("")
 async def list_gallery(
     tenant: TenantDep,
@@ -211,7 +339,7 @@ async def list_gallery(
     offset: int = Query(0, ge=0),
     limit: int = Query(24, ge=1, le=MAX_PAGE_SIZE),
     q: str = Query("", max_length=120),
-    kind: Literal["all", "generated", "recolor"] = "all",
+    kind: Literal["all", "generated", "recolor", "uploaded"] = "all",
     folder: FolderFilter = "all",
     job_id: UUID | None = None,
 ):

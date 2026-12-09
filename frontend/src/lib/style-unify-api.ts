@@ -52,9 +52,12 @@ function imageUrl(value: unknown): string {
 }
 
 function readSource(row: Record<string, unknown>): SourceImage {
+  const kind = row.kind === 'uploaded' ? 'uploaded' : 'generated'
+  const job_id = kind === 'uploaded' ? (row.job_id === null ? null : invalid()) : text(row.job_id)
   return {
-    id: text(row.id), job_id: text(row.job_id), sku_id: text(row.sku_id), file_url: imageUrl(row.file_url),
+    id: text(row.id), kind, job_id, sku_id: text(row.sku_id), file_url: imageUrl(row.file_url),
     output_type: text(row.output_type), platform: row.platform == null ? null : text(row.platform),
+    ...(row.original_name == null ? {} : { original_name: text(row.original_name) }),
     created_at: row.created_at == null ? null : text(row.created_at),
   }
 }
@@ -130,9 +133,10 @@ export function styleError(cause: unknown) {
 
 export const styleUnifyApi = {
   async gallery(query: string, offset: number, signal: AbortSignal, folder = 'all') {
-    const params = new URLSearchParams({ kind: 'generated', q: query, offset: String(offset), limit: String(STYLE_GALLERY_PAGE_SIZE), folder })
+    const params = new URLSearchParams({ kind: 'all', q: query, offset: String(offset), limit: String(STYLE_GALLERY_PAGE_SIZE), folder })
     const data = record(await api.get<unknown>(`/v1/gallery?${params}`, { signal, cache: 'no-store' }))
-    const items = list(data.items, record).filter((row) => row.kind === 'generated' && row.output_type !== 'video' && row.deleted_at == null)
+    const items = list(data.items, record).filter((row) => row.deleted_at == null
+      && (row.kind === 'uploaded' || (row.kind === 'generated' && row.output_type !== 'video')))
     return { items: items.map(readSource), hasMore: boolean(data.has_more) }
   },
   async upload(file: File) {

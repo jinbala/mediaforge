@@ -15,7 +15,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
       POSTGRES_DB: ${POSTGRES_DB:-mediaforge}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -28,7 +28,7 @@ services:
     image: redis:7-alpine
     restart: unless-stopped
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -39,7 +39,7 @@ services:
     image: redis:7-alpine
     restart: unless-stopped
     ports:
-      - "6380:6379"
+      - "127.0.0.1:6380:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -58,8 +58,8 @@ services:
       MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
       MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin}
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     volumes:
       - miniodata:/minio_data
     healthcheck:
@@ -118,8 +118,8 @@ services:
       MINIO_SECRET_ACCESS_KEY: ${MINIO_SECRET_KEY:-minioadmin}
       MQ_TYPE: woodpecker
     ports:
-      - "19530:19530"
-      - "9091:9091"
+      - "127.0.0.1:19530:19530"
+      - "127.0.0.1:9091:9091"
     volumes:
       - milvusdata:/var/lib/milvus
     depends_on:
@@ -151,7 +151,7 @@ services:
     pull_policy: never
     restart: unless-stopped
     ports:
-      - "8100:8100"
+      - "127.0.0.1:8100:8100"
     env_file: .env
     environment: *app-environment
     depends_on:
@@ -220,7 +220,7 @@ services:
       NEXT_PUBLIC_ALLOW_SELF_SIGNUP: ${ALLOW_SELF_SIGNUP:-false}
       BACKEND_URL: http://api:8100
     ports:
-      - "3100:3100"
+      - "127.0.0.1:3100:3100"
     depends_on:
       api:
         condition: service_healthy
